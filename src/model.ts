@@ -112,7 +112,8 @@ export function trace(c: Corridor, x: number, h0: number, elev: number, own?: La
 
 /** Relative air mass (Kasten & Young 1989). About 38 at the horizon. */
 export const airMass = (e: number) => 1 / (Math.sin(Math.max(e, 0) * RAD) + 0.50572 * (Math.max(e, 0) + 6.07995) ** -1.6364)
-const HAZE_LIMIT = 10 // optical path beyond which the disc is lost against the sky
+// Forward-scattered boundary-layer aerosol lets the red solar disc remain visible through moderate coastal haze.
+const HAZE_LIMIT = 16.5
 
 /** Apparent elevation at which haze swallows the sun; 0 if it survives to the horizon. */
 export function hazeFadeAngle(aod: number) {
@@ -156,7 +157,7 @@ function cloudRay(c: Corridor, x: number, h: number, base: number, apparent: num
 /** Fast burn-only evaluation used during timeline scans and perturbation runs. */
 function measureBurn(c: Corridor, elev: number): { burn: number; burnBy: Record<LayerName, number> } {
   const apparent = elev + REFRACTION
-  const clean = Math.exp(-1.2 * corridorHaze(c))
+  const clean = Math.exp(-0.75 * corridorHaze(c))
   const burnBy = { low: 0, mid: 0, high: 0 }
   for (let li = 0; li < 3; li++) {
     const L = LAYERS[li]
@@ -186,7 +187,7 @@ export function skyState(c: Corridor, elev: number): SkyState {
   const lit = { low: new Array<number>(6), mid: new Array<number>(6), high: new Array<number>(6) }
   const red = { low: new Array<number>(6), mid: new Array<number>(6), high: new Array<number>(6) }
   const burnBy = { low: 0, mid: 0, high: 0 }
-  const clean = Math.exp(-1.2 * haze)
+  const clean = Math.exp(-0.75 * haze)
   for (let li = 0; li < 3; li++) {
     const L = LAYERS[li]
     const name = L.name
@@ -295,8 +296,12 @@ function nudgeCorridor(c: Corridor, dl: number, dm: number, dh: number): Corrido
 }
 
 export interface Phase { id: string; name: string; from: number; to: number; note: string }
+export type QualityTier = 'Spectacular' | 'Vivid' | 'Good' | 'Subtle' | 'Muted'
+export interface Swatch { name: string; color: string }
+export interface CurvePoint { t: number; elev: number; burn: number }
 
 export interface Evening {
+  mode: SunEvents['mode']
   events: SunEvents
   outcome: OutcomeId
   summary: string
@@ -315,6 +320,11 @@ export interface Evening {
   alternative: OutcomeId | null
   glow: number
   score: number
+  quality: number
+  tier: QualityTier
+  swatches: Swatch[]
+  accent: string
+  burnCurve: CurvePoint[]
   corridor: Corridor
   metrics: Metrics
   stateAt: (ms: number) => SkyState
@@ -322,31 +332,102 @@ export interface Evening {
 
 const pct = (x: number) => `${Math.round(x * 100)}%`
 
+function toHex(r: number, g: number, b: number) {
+  const f = (v: number) => Math.round(clamp(v) * 255).toString(16).padStart(2, '0')
+  return `#${f(r)}${f(g)}${f(b)}`
+}
+function mixRgb(a: [number, number, number], b: [number, number, number], t: number): [number, number, number] {
+  const k = clamp(t)
+  return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+}
+
+function buildSwatches(m: Metrics, haze: number, outcome: OutcomeId): { swatches: Swatch[]; accent: string } {
+  const g = clamp(m.glow / 0.55)
+  const h = clamp(m.horizon)
+  const murk = smooth(0.4, 1.2, haze)
+  const zenith = mixRgb([0.11, 0.16, 0.28], [0.16, 0.14, 0.34], g * 0.7)
+  const midBase = outcome === 'overcast'
+    ? mixRgb([0.23, 0.27, 0.36], [0.34, 0.36, 0.45], m.before * 0.6)
+    : mixRgb([0.27, 0.31, 0.48], [0.64, 0.31, 0.45], g)
+  const mid = mixRgb(midBase, [0.46, 0.41, 0.42], murk * 0.45)
+  const horBase = outcome === 'overcast'
+    ? mixRgb([0.36, 0.40, 0.48], [0.62, 0.46, 0.38], m.before * 0.7)
+    : mixRgb([0.92, 0.60, 0.34], [0.98, 0.42, 0.29], Math.max(g * 0.85, murk * 0.5))
+  const hor = mixRgb(horBase, [0.76, 0.47, 0.34], murk * 0.5)
+  const burnBase = m.glow >= GLOW_MIN
+    ? mixRgb([0.98, 0.57, 0.35], [0.97, 0.28, 0.42], smooth(0.18, 0.55, m.glow))
+    : mixRgb([0.48, 0.50, 0.58], [0.96, 0.76, 0.48], h * 0.85)
+  const burn = mixRgb(burnBase, [0.74, 0.45, 0.40], murk * 0.45)
+  const goldBase = mixRgb([0.42, 0.46, 0.56], [1.0, 0.82, 0.50], Math.max(h, m.before) * (1 - murk * 0.35))
+  const swatches: Swatch[] = [
+    { name: 'Zenith', color: toHex(...zenith) },
+    { name: 'Mid sky', color: toHex(...mid) },
+    { name: m.glow >= GLOW_MIN ? 'Cloud burn' : 'Afterlight', color: toHex(...burn) },
+    { name: 'Horizon', color: toHex(...hor) },
+    { name: 'Golden light', color: toHex(...goldBase) },
+  ]
+  const accentRgb: [number, number, number] = m.glow >= GLOW_MIN ? burn : h >= 0.45 ? hor : [0.58, 0.67, 0.86]
+  const accent = toHex(...accentRgb)
+  return { swatches, accent }
+}
+
+function qualityScore(m: Metrics, haze: number, outcome: OutcomeId): { quality: number; tier: QualityTier } {
+  const hazePen = smooth(0.45, 1.35, haze) * 24
+  const raw = 14
+    + m.horizon * 34
+    + Math.min(m.glow, 0.55) * 95
+    + m.before * 10
+    + (m.clearing ? 8 : 0)
+    + (outcome === 'slot' ? 6 : 0)
+    - hazePen
+  const quality = Math.round(clamp(raw, 6, 99))
+  const tier: QualityTier =
+    quality >= 84 ? 'Spectacular'
+    : quality >= 68 ? 'Vivid'
+    : quality >= 50 ? 'Good'
+    : quality >= 32 ? 'Subtle'
+    : 'Muted'
+  return { quality, tier }
+}
+
 export function predictEvening(at: CorridorAt, ev: SunEvents, lat: number, lon: number, leadDays: number): Evening | null {
+  const isRise = ev.mode === 'sunrise'
   const corridor = at(ev.sunset)
   const earlier = at(ev.sunset - 2.5 * HOUR)
   if (!corridor || !earlier) return null
 
   const elevAt = (t: number) => solarPosition(t, lat, lon).elevation
-  const end = Math.min(ev.dusk ?? Infinity, ev.sunset + 60 * MIN)
-  // Pre-sample the post-sunset timeline once so base, peak window, and perturbations share it.
+  const dusk = ev.dusk ?? (isRise ? ev.sunset - 90 * MIN : ev.sunset + 90 * MIN)
+  // Pre-sample the twilight window once: post-sunset for sunset, pre-sunrise for sunrise.
   const times: number[] = []
   const elevs: number[] = []
   const corridors: Corridor[] = []
-  for (let t = ev.sunset; t <= end; t += MIN) {
-    const k = t === ev.sunset ? corridor : at(t)
-    if (!k) break
-    times.push(t)
-    elevs.push(elevAt(t))
-    corridors.push(k)
+  if (isRise) {
+    const startTw = Math.max(ev.dusk ?? -Infinity, ev.sunset - 60 * MIN)
+    for (let t = ev.sunset; t >= startTw; t -= MIN) {
+      const k = t === ev.sunset ? corridor : at(t)
+      if (!k) break
+      times.push(t)
+      elevs.push(elevAt(t))
+      corridors.push(k)
+    }
+  } else {
+    const endTw = Math.min(ev.dusk ?? Infinity, ev.sunset + 60 * MIN)
+    for (let t = ev.sunset; t <= endTw; t += MIN) {
+      const k = t === ev.sunset ? corridor : at(t)
+      if (!k) break
+      times.push(t)
+      elevs.push(elevAt(t))
+      corridors.push(k)
+    }
   }
 
-  const baseFade = hazeFadeAngle(corridorHaze(corridor))
+  const baseHaze = corridorHaze(corridor)
+  const baseFade = hazeFadeAngle(baseHaze)
   const base = measureFromSamples(corridor, earlier[0].low, earlier[0].mid, times, elevs, corridors, baseFade, 1)
   const m = base.metrics
   const outcome = classify(m)
   const stateAt = (t: number) => skyState(at(t) ?? corridor, elevAt(t))
-  const dusk = ev.dusk ?? ev.sunset + 90 * MIN
 
   // Peak color: when the clouds burn hardest, or the richest stretch of clear twilight.
   let peak: { from: number; to: number }
@@ -358,33 +439,60 @@ export function predictEvening(at: CorridorAt, ev: SunEvents, lat: number, lon: 
     let ti = base.glowIdx
     while (fi > 0 && burns[fi - 1] >= thresh) fi--
     while (ti + 1 < burns.length && burns[ti + 1] >= thresh) ti++
-    let from = times[fi]
-    let to = times[ti]
-    // If twilight stretches past the 60-minute pre-sampled window, continue checking.
-    if (ti === burns.length - 1) {
-      while (to + MIN <= dusk) {
-        const k = at(to + MIN) ?? corridor
-        if (measureBurn(k, elevAt(to + MIN)).burn < thresh) break
-        to += MIN
+    if (isRise) {
+      // times[] walks backwards from sunrise to dawn, so times[ti] <= times[fi]
+      let from = times[ti]
+      let to = times[fi]
+      if (ti === burns.length - 1) {
+        while (from - MIN >= dusk) {
+          const k = at(from - MIN) ?? corridor
+          if (measureBurn(k, elevAt(from - MIN)).burn < thresh) break
+          from -= MIN
+        }
       }
+      peak = { from: Math.min(from, to - 2 * MIN), to }
+    } else {
+      let from = times[fi]
+      let to = times[ti]
+      if (ti === burns.length - 1) {
+        while (to + MIN <= dusk) {
+          const k = at(to + MIN) ?? corridor
+          if (measureBurn(k, elevAt(to + MIN)).burn < thresh) break
+          to += MIN
+        }
+      }
+      peak = { from, to: Math.max(to, from + 2 * MIN) }
     }
-    peak = { from, to: Math.max(to, from + 2 * MIN) }
   } else {
     const cross = (e: number, fallback: number) => {
       for (let i = 0; i < elevs.length; i++) {
         if (elevs[i] <= e) {
           if (i > 0 && elevs[i - 1] > e) {
-            const half = times[i] - MIN / 2
+            const half = isRise ? times[i] + MIN / 2 : times[i] - MIN / 2
             if (elevAt(half) <= e) return half
           }
           return times[i]
         }
       }
-      for (let t = times[times.length - 1] + MIN / 2; t < dusk; t += MIN / 2) if (elevAt(t) <= e) return t
+      if (isRise) {
+        for (let t = times[times.length - 1] - MIN / 2; t > dusk; t -= MIN / 2) if (elevAt(t) <= e) return t
+      } else {
+        for (let t = times[times.length - 1] + MIN / 2; t < dusk; t += MIN / 2) if (elevAt(t) <= e) return t
+      }
       return fallback
     }
-    peak = { from: cross(-2, ev.sunset + 8 * MIN), to: cross(-4, dusk) }
+    if (isRise) {
+      const a = cross(-4, dusk)
+      const b = cross(-2, ev.sunset - 8 * MIN)
+      peak = { from: Math.min(a, b), to: Math.max(a, b) }
+    } else {
+      peak = { from: cross(-2, ev.sunset + 8 * MIN), to: cross(-4, dusk) }
+    }
   }
+
+  // Build chronological elevation + burn curve across the window for charts.
+  const burnCurve: CurvePoint[] = times.map((t, i) => ({ t, elev: elevs[i], burn: base.burns![i] }))
+  if (isRise) burnCurve.reverse()
 
   // Forecast error grows with lead time, so the nudges do too.
   const d = Math.min(0.1 + 0.03 * leadDays, 0.3)
@@ -441,83 +549,140 @@ export function predictEvening(at: CorridorAt, ev: SunEvents, lat: number, lon: 
   const alternative = [...others].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
 
   const minsBeforeFade = m.fade > 0 ? fadeMinutes(m.fade, ev, elevAt) : 0
-  // Sun out all evening, then lost behind a distant bank: not what anyone would call overcast.
+  // Sun out all golden hour, then lost behind a distant bank: not what anyone would call overcast.
   const bank = outcome === 'overcast' && m.before > 0.45
+  const dir = isRise ? 1 : -1
   const bestMoment =
-    outcome === 'clean' || outcome === 'slot' ? ev.touch - 2 * MIN
-    : outcome === 'haze' ? ev.sunset - (minsBeforeFade + 4) * MIN
-    : bank ? ev.sunset - 18 * MIN
-    : outcome === 'overcast' ? ev.sunset - 5 * MIN
-    : colored ? (m.glowAt + peak.from) / 2 : ev.touch - 2 * MIN
+    outcome === 'clean' || outcome === 'slot' ? ev.touch + dir * 2 * MIN
+    : outcome === 'haze' ? ev.sunset + dir * (minsBeforeFade + 4) * MIN
+    : bank ? ev.sunset + dir * 18 * MIN
+    : outcome === 'overcast' ? ev.sunset + dir * 5 * MIN
+    : colored ? (m.glowAt + (isRise ? peak.to : peak.from)) / 2 : ev.touch + dir * 2 * MIN
 
   const best =
-    bank ? { from: ev.sunset - 30 * MIN, to: ev.sunset - 10 * MIN }
+    bank ? (isRise ? { from: ev.sunset + 10 * MIN, to: ev.sunset + 30 * MIN } : { from: ev.sunset - 30 * MIN, to: ev.sunset - 10 * MIN })
     : outcome === 'overcast' ? null
-    : outcome === 'haze' ? { from: bestMoment - 12 * MIN, to: bestMoment + 4 * MIN }
-    : outcome === 'clean' || outcome === 'slot' || !colored ? { from: ev.sunset - 12 * MIN, to: ev.sunset + 3 * MIN }
+    : outcome === 'haze' ? (isRise ? { from: bestMoment - 4 * MIN, to: bestMoment + 12 * MIN } : { from: bestMoment - 12 * MIN, to: bestMoment + 4 * MIN })
+    : outcome === 'clean' || outcome === 'slot' || !colored
+      ? (isRise ? { from: ev.sunset - 3 * MIN, to: ev.sunset + 12 * MIN } : { from: ev.sunset - 12 * MIN, to: ev.sunset + 3 * MIN })
     : peak
+
   const blocked = m.horizon < 0.45
   const lateFade = m.fade >= 1
   const sunAnswer = blocked
-    ? { value: m.horizon < 0.2 ? 'No' : 'Unlikely', detail: 'Cloud stands in front of the sun as it sets' }
+    ? { value: m.horizon < 0.2 ? 'No' : 'Unlikely', detail: isRise ? 'Cloud stands in front of the sun as it rises' : 'Cloud stands in front of the sun as it sets' }
     : lateFade
-      ? { value: 'Not quite', detail: `Haze swallows the disc about ${minsBeforeFade} min before sunset` }
+      ? { value: 'Not quite', detail: isRise ? `Haze hides the disc until about ${minsBeforeFade} min after sunrise` : `Haze swallows the disc about ${minsBeforeFade} min before sunset` }
       : m.horizon < 0.7
-        ? { value: 'Partly', detail: 'Broken cloud will cross the disc on the way down' }
-        : { value: 'Yes', detail: 'You should see the disc touch the horizon' }
+        ? { value: 'Partly', detail: isRise ? 'Broken cloud crosses the disc as it climbs' : 'Broken cloud will cross the disc on the way down' }
+        : { value: 'Yes', detail: isRise ? 'You should see the disc break cleanly over the horizon' : 'You should see the disc touch the horizon' }
+
   const gby = base.glowBurnBy
   const main: LayerName = gby.mid > gby.high ? (gby.low > gby.mid ? 'low' : 'mid') : (gby.low > gby.high ? 'low' : 'high')
   const glowAnswer = !colored
     ? corridorCanvas(corridor) < 0.2
-      ? { value: 'Gradient only', detail: 'Too few clouds to catch light, so expect a smooth fade' }
+      ? { value: 'Gradient only', detail: 'Too few clouds to catch light, so expect a smooth gradient' }
       : { value: 'No', detail: 'The clouds overhead won’t get light from below' }
     : m.glow >= GLOW_VIVID
       ? { value: 'Yes, strongly', detail: `${cap(main)} cloud is well placed to catch the light` }
       : { value: 'Some', detail: `Expect patches of color on the ${main} cloud` }
 
-  const rel = (t: number) => Math.round((t - ev.sunset) / MIN)
-  const summary = {
-    afterglow: `The disc should stay visible down to the horizon. Stay put afterwards: color peaks ${rel(peak.from)} to ${rel(peak.to)} minutes after sunset.`,
-    clearing: `It looks closed in earlier, but the cloud thins before sunset. ${colored ? `The leftover cloud should color up ${rel(peak.from)} to ${rel(peak.to)} minutes after.` : 'Expect a clean finish with little cloud left to color.'}`,
-    slot: `Cloud covers most of the sky, with an opening low down toward the sun. Watch the last few minutes: the light arrives late and suddenly.${colored ? ' The deck can glow from below straight after.' : ''}`,
-    hidden: `Low light still gets under the clouds from beyond the horizon. Look up rather than out, ${rel(peak.from)} to ${rel(peak.to)} minutes after sunset.`,
-    clean: `Little cloud in the way and little to catch the light afterwards. The show is the disc itself, then a smooth orange-to-blue fade.`,
-    haze: `Expect a dull red disc that dims and vanishes about ${m.fade.toFixed(0)}° above the horizon, roughly ${minsBeforeFade} minutes before sunset time.${colored ? ` The clouds can still pick up color ${rel(peak.from)} to ${rel(peak.to)} minutes after.` : ''}`,
-    overcast: bank ? 'You should get sun for most of golden hour, then a bank of cloud far out swallows it before it reaches the horizon. Little color follows.' : `Cloud blocks the light path both to you and to the clouds overhead. Expect the sky to go from gray to dark blue.`,
-  }[outcome]
+  const rel = (t: number) => Math.round(Math.abs(t - ev.sunset) / MIN)
+  const peakA = isRise ? rel(peak.to) : rel(peak.from)
+  const peakB = isRise ? rel(peak.from) : rel(peak.to)
+  const summary = isRise
+    ? {
+        afterglow: `Clouds ignite ${peakB} to ${peakA} minutes before sunrise, then the disc rises cleanly above the horizon.`,
+        clearing: `Cloud thins ahead of dawn. ${colored ? `Leftover cloud lights up ${peakB} to ${peakA} minutes before sunrise.` : 'Expect a crisp, clear sunrise with little cloud left to color.'}`,
+        slot: `Cloud covers most of the sky with an opening low to the east. Watch right at sunrise for a sudden burst of horizon light.${colored ? ' The underside of the deck can glow just before.' : ''}`,
+        hidden: `Low light slips under the clouds before the sun clears the horizon. Look up ${peakB} to ${peakA} minutes before sunrise.`,
+        clean: `Little cloud in the way and little overhead to catch dawn color. Expect a smooth violet-to-gold ramp, then a clean rising disc.`,
+        haze: `Heavy haze softens the dawn—the disc emerges dull red about ${m.fade.toFixed(0)}° up, roughly ${minsBeforeFade} minutes after sunrise.${colored ? ` High clouds can still catch soft color ${peakB} to ${peakA} minutes beforehand.` : ''}`,
+        overcast: bank ? 'A distant cloud bank hides the rising disc at first, then direct golden light breaks through higher up.' : 'Cloud blocks the light path both to you and to the clouds overhead. Expect a muted gray dawn.',
+      }[outcome]
+    : {
+        afterglow: `The disc should stay visible down to the horizon. Stay put afterwards: color peaks ${peakA} to ${peakB} minutes after sunset.`,
+        clearing: `It looks closed in earlier, but the cloud thins before sunset. ${colored ? `The leftover cloud should color up ${peakA} to ${peakB} minutes after.` : 'Expect a clean finish with little cloud left to color.'}`,
+        slot: `Cloud covers most of the sky, with an opening low down toward the sun. Watch the last few minutes: the light arrives late and suddenly.${colored ? ' The deck can glow from below straight after.' : ''}`,
+        hidden: `Low light still gets under the clouds from beyond the horizon. Look up rather than out, ${peakA} to ${peakB} minutes after sunset.`,
+        clean: `Little cloud in the way and little to catch the light afterwards. The show is the disc itself, then a smooth orange-to-blue fade.`,
+        haze: `Expect a dull red disc that dims and vanishes about ${m.fade.toFixed(0)}° above the horizon, roughly ${minsBeforeFade} minutes before sunset time.${colored ? ` The clouds can still pick up color ${peakA} to ${peakB} minutes after.` : ''}`,
+        overcast: bank ? 'You should get sun for most of golden hour, then a bank of cloud far out swallows it before it reaches the horizon. Little color follows.' : `Cloud blocks the light path both to you and to the clouds overhead. Expect the sky to go from gray to dark blue.`,
+      }[outcome]
 
-  const phases: Phase[] = [
-    {
-      id: 'golden', name: 'Golden hour', from: ev.golden, to: ev.touch,
-      note: m.before > 0.6 ? (lateFade ? 'Soft, warm light with a milky sky' : 'Direct, warm light and long shadows')
-        : m.before > 0.3 ? 'Sun in and out of cloud' : 'Flat light, sun behind cloud',
-    },
-    {
-      id: 'touch', name: 'Horizon touch', from: ev.touch, to: ev.sunset,
-      note: blocked ? 'The disc is hidden behind cloud' : lateFade ? 'Already lost in the haze'
-        : m.horizon > 0.7 ? 'The disc meets the horizon in view' : 'The disc shows through gaps',
-    },
-    {
-      id: 'early', name: 'Early afterglow', from: ev.sunset, to: peak.from,
-      note: colored ? 'Clouds turn from gold to orange' : bank ? 'A dim glow above the cloud bank' : blocked ? 'The light drops quickly' : 'Orange band holds along the horizon',
-    },
-    {
-      id: 'peak', name: colored ? 'Peak burn' : blocked ? 'Last light' : 'Deepest color', from: peak.from, to: peak.to,
-      note: colored
-        ? `${m.glow >= GLOW_VIVID ? 'Strong pink and red' : (m.fade >= 1 ? 'Muted pink' : 'Soft orange and pink')} on the ${main} cloud`
-        : bank ? 'Dull red low down, blue above' : blocked ? 'Gray turning blue' : 'Red low down, violet above it',
-    },
-    { id: 'twilight', name: 'Blue hour', from: peak.to, to: dusk, note: 'Color drains and the sky goes deep blue' },
-  ]
+  const phases: Phase[] = isRise
+    ? [
+        { id: 'twilight', name: 'Blue hour', from: dusk, to: peak.from, note: 'Deep blue sky begins warming low in the east' },
+        {
+          id: 'peak', name: colored ? 'Peak dawn burn' : blocked ? 'First light' : 'Deepest color', from: peak.from, to: peak.to,
+          note: colored
+            ? `${m.glow >= GLOW_VIVID ? 'Strong pink and crimson' : (lateFade ? 'Muted pink' : 'Soft orange and pink')} on the ${main} cloud`
+            : bank ? 'Dull red low down, blue above' : blocked ? 'Dark blue lifting to gray' : 'Violet overhead, warm amber band below',
+        },
+        {
+          id: 'early', name: 'Pre-sunrise glow', from: peak.to, to: ev.sunset,
+          note: colored ? 'Color shifts from crimson to bright gold' : bank ? 'A bright rim behind the distant cloud bank' : blocked ? 'Soft diffuse light before sunrise' : 'Bright golden band hugs the eastern horizon',
+        },
+        {
+          id: 'touch', name: 'Horizon break', from: ev.sunset, to: ev.touch,
+          note: blocked ? 'The disc rises behind cloud' : lateFade ? 'Still muted inside the low haze'
+            : m.horizon > 0.7 ? 'The disc clears the horizon in view' : 'The disc flashes through cloud gaps',
+        },
+        {
+          id: 'golden', name: 'Golden hour', from: ev.touch, to: ev.golden,
+          note: m.before > 0.6 ? (lateFade ? 'Soft, warm light through hazy air' : 'Crisp warm light and long morning shadows')
+            : m.before > 0.3 ? 'Sun in and out of cloud' : 'Flat morning light behind cloud',
+        },
+      ]
+    : [
+        {
+          id: 'golden', name: 'Golden hour', from: ev.golden, to: ev.touch,
+          note: m.before > 0.6 ? (lateFade ? 'Soft, warm light with a milky sky' : 'Direct, warm light and long shadows')
+            : m.before > 0.3 ? 'Sun in and out of cloud' : 'Flat light, sun behind cloud',
+        },
+        {
+          id: 'touch', name: 'Horizon touch', from: ev.touch, to: ev.sunset,
+          note: blocked ? 'The disc is hidden behind cloud' : lateFade ? 'Already lost in the haze'
+            : m.horizon > 0.7 ? 'The disc meets the horizon in view' : 'The disc shows through gaps',
+        },
+        {
+          id: 'early', name: 'Early afterglow', from: ev.sunset, to: peak.from,
+          note: colored ? 'Clouds turn from gold to orange' : bank ? 'A dim glow above the cloud bank' : blocked ? 'The light drops quickly' : 'Orange band holds along the horizon',
+        },
+        {
+          id: 'peak', name: colored ? 'Peak burn' : blocked ? 'Last light' : 'Deepest color', from: peak.from, to: peak.to,
+          note: colored
+            ? `${m.glow >= GLOW_VIVID ? 'Strong pink and red' : (lateFade ? 'Muted pink' : 'Soft orange and pink')} on the ${main} cloud`
+            : bank ? 'Dull red low down, blue above' : blocked ? 'Gray turning blue' : 'Red low down, violet above it',
+        },
+        { id: 'twilight', name: 'Blue hour', from: peak.to, to: dusk, note: 'Color drains and the sky goes deep blue' },
+      ]
+
+  const riseHeadlines: Record<OutcomeId, string> = {
+    afterglow: 'Clouds ignite before dawn, then a clean sunrise',
+    clearing: 'The sky opens up just in time for sunrise',
+    slot: 'Gray dawn, until the sun flashes through a horizon gap',
+    hidden: 'The sun stays hidden, but the dawn clouds catch color',
+    clean: 'A clean sunrise all the way off the horizon',
+    haze: 'The sun emerges muted through heavy morning haze',
+    overcast: 'No sun at the horizon, and little dawn color',
+  }
+  const { quality, tier } = qualityScore(m, baseHaze, outcome)
+  const { swatches, accent } = buildSwatches(m, baseHaze, outcome)
 
   return {
+    mode: ev.mode,
     events: ev, outcome, summary, best,
-    headline: bank ? 'The sun sinks behind distant cloud before it sets' : OUTCOMES[outcome].headline,
-    short: bank ? 'Sinks behind distant cloud' : OUTCOMES[outcome].short,
+    headline: bank
+      ? (isRise ? 'The sun rises behind distant cloud, then breaks clear' : 'The sun sinks behind distant cloud before it sets')
+      : (isRise ? riseHeadlines[outcome] : OUTCOMES[outcome].headline),
+    short: bank ? (isRise ? 'Hidden low, clears later' : 'Sinks behind distant cloud') : OUTCOMES[outcome].short,
     sunAnswer, glowAnswer, peak, bestMoment,
     phases: phases.filter((p) => p.to - p.from >= 1.5 * MIN),
-    reasons: explain(corridor, m), agree, trials, alternative, glow: m.glow,
-    score: OUTCOMES[outcome].rank + (bank ? 1 : 0) + m.glow * 5 + m.horizon, corridor, metrics: m, stateAt,
+    reasons: explain(corridor, m, isRise), agree, trials, alternative, glow: m.glow,
+    score: OUTCOMES[outcome].rank + (bank ? 1 : 0) + m.glow * 5 + m.horizon,
+    quality, tier, swatches, accent, burnCurve,
+    corridor, metrics: m, stateAt,
   }
 }
 
@@ -526,36 +691,39 @@ const corridorCanvas = (c: Corridor) =>
   Math.max(...(['low', 'mid', 'high'] as const).map((l) => (c[0][l] + c[1][l] + c[2][l] + c[3][l]) / 4))
 
 function fadeMinutes(angle: number, ev: SunEvents, elevAt: (t: number) => number) {
+  const step = ev.mode === 'sunrise' ? MIN : -MIN
   let t = ev.sunset
-  while (elevAt(t) + REFRACTION < angle && ev.sunset - t < 180 * MIN) t -= MIN
-  return Math.round((ev.sunset - t) / MIN)
+  while (elevAt(t) + REFRACTION < angle && Math.abs(t - ev.sunset) < 180 * MIN) t += step
+  return Math.round(Math.abs(t - ev.sunset) / MIN)
 }
 
-function explain(c: Corridor, m: Metrics): string[] {
+function explain(c: Corridor, m: Metrics, isRise = false): string[] {
   const out: string[] = []
+  const label = isRise ? 'first' : 'last'
+  const event = isRise ? 'sunrise' : 'sunset'
   // The grazing ray meets low cloud roughly 85–180 km out and mid cloud beyond 200 km.
   const farLow = Math.max(coverAt(c, 'low', 110), coverAt(c, 'low', 170))
   const farMid = c[5].mid
   if (m.horizon >= 0.45)
-    out.push(m.horizon < 0.7 ? `The sun’s last rays skim through the low cloud layer 85 to 180 km away. Cover there reaches ${pct(farLow)}, so the disc may only show in part.` : `The sun’s last rays skim through the low cloud layer 85 to 180 km away. Cover there is ${pct(farLow)} at most, open enough for the disc to show.`)
+    out.push(m.horizon < 0.7 ? `The sun’s ${label} rays skim through the low cloud layer 85 to 180 km away. Cover there reaches ${pct(farLow)}, so the disc may only show in part.` : `The sun’s ${label} rays skim through the low cloud layer 85 to 180 km away. Cover there is ${pct(farLow)} at most, open enough for the disc to show.`)
   else if (farLow >= farMid)
-    out.push(`The sun’s last rays have to cross the low cloud layer 85 to 180 km away, where cover reaches ${pct(farLow)}. That hides the disc.`)
-  else out.push(`Mid-level cloud 240 km toward the sun covers ${pct(farMid)} of the sky, right where the last rays pass. That hides the disc.`)
+    out.push(`The sun’s ${label} rays have to cross the low cloud layer 85 to 180 km away, where cover reaches ${pct(farLow)}. That hides the disc.`)
+  else out.push(`Mid-level cloud 240 km toward the sun covers ${pct(farMid)} of the sky, right where the ${label} rays pass. That hides the disc.`)
 
   const near = (l: LayerName) => (c[0][l] + c[1][l] + c[2][l]) / 3
-  if (Math.max(near('low'), near('mid'), near('high')) < 0.12) out.push('There’s almost no cloud between you and the sunset, so nothing overhead can catch color once the sun is down.')
+  if (Math.max(near('low'), near('mid'), near('high')) < 0.12) out.push(`There’s almost no cloud between you and the ${event}, so expect a clean sky gradient rather than lit clouds.`)
   else if (m.glow >= GLOW_MIN)
-    out.push(`Nearby cloud (${pct(near('high'))} high, ${pct(near('mid'))} mid) gives the light something to hit, and the path beneath it is open enough after sunset.`)
+    out.push(`Nearby cloud (${pct(near('high'))} high, ${pct(near('mid'))} mid) gives the light something to hit, and the path beneath it stays open.`)
   else if (near('low') > 0.6) out.push(`Low cloud covers ${pct(near('low'))} of the sky near you, which hides anything happening higher up.`)
   else out.push('There is cloud near you, but light coming from below the horizon is blocked or too weak to color it.')
 
   const aod = corridorHaze(c)
   const est = c[0].aodEstimated ? ' (estimated from visibility)' : ''
   out.push(
-    m.fade >= 1 ? `Haze is thick, with an aerosol depth of ${aod.toFixed(2)}${est}. Seen through that much air, the sun dims out ${m.fade.toFixed(1)}° up.`
-    : aod > 0.2 ? `There’s some haze, with an aerosol depth of ${aod.toFixed(2)}${est}. It will redden the disc and soften color.`
-    : `The air is clear, with an aerosol depth of ${aod.toFixed(2)}${est}, so colors should stay clean.`)
-  if (m.clearing) out.push('Cloud over you thins sharply in the two and a half hours before sunset.')
-  if ((c[0].rainChance ?? 0) >= 40) out.push(`There’s a ${Math.round(c[0].rainChance!)}% chance of rain where you are around sunset.`)
+    m.fade >= 1 ? `Haze is heavy, with an aerosol depth of ${aod.toFixed(2)}${est}. Seen through that much air, the sun dims out ${m.fade.toFixed(1)}° up.`
+    : aod > 0.3 ? `Moderate coastal/atmospheric haze (aerosol depth ${aod.toFixed(2)}${est}) will deepen the disc into rich orange and crimson near the horizon.`
+    : `The air is crisp, with an aerosol depth of ${aod.toFixed(2)}${est}, so colors should stay vivid and clean.`)
+  if (m.clearing) out.push(`Cloud over you thins sharply in the two and a half hours before ${event}.`)
+  if ((c[0].rainChance ?? 0) >= 40) out.push(`There’s a ${Math.round(c[0].rainChance!)}% chance of rain where you are around ${event}.`)
   return out
 }

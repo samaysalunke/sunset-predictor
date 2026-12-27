@@ -33,3 +33,15 @@ export function localNoon(ms: number, tz: string, add = 0) {
 
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW']
 export const compass = (deg: number) => COMPASS[Math.round(deg / 22.5) % 16]
+
+export function formatCountdown(targetMs: number, nowMs: number, label: string): string | null {
+  const diff = targetMs - nowMs
+  if (diff < -45 * 60_000 || diff > 36 * HOUR) return null
+  if (Math.abs(diff) < 60_000) return `${label} now`
+  if (diff < 0) return `${label} ${Math.round(-diff / 60_000)}m ago`
+  const totalMin = Math.round(diff / 60_000)
+  const h = Math.floor(totalMin / 60)
+  const m = totalMin % 60
+  if (h === 0) return `${label} in ${m}m`
+  return m === 0 ? `${label} in ${h}h` : `${label} in ${h}h ${m}m`
+}

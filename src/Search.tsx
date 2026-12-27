@@ -34,8 +34,12 @@ export function Search({ onPick, onLocate, locating }: { onPick: (p: Place) => v
   return (
     <div className="search">
       <div className="field">
+        <svg className="search-ico" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+          <circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.75" />
+          <path d="M12.8 12.8L17 17" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+        </svg>
         <input
-          ref={input} type="search" enterKeyHint="search" value={text} placeholder="City, beach, region, or coordinates" aria-label="Search for a place"
+          ref={input} type="search" enterKeyHint="search" value={text} placeholder="Search city, beach, region, or coords…" aria-label="Search for a place"
           role="combobox" aria-expanded={showing} aria-controls={id} aria-autocomplete="list" autoComplete="off" spellCheck={false}
           aria-activedescendant={showing && results[active] ? `${id}-${active}` : undefined}
           onChange={(e) => { setText(e.target.value); setOpen(true) }}
@@ -63,7 +67,13 @@ export function Search({ onPick, onLocate, locating }: { onPick: (p: Place) => v
           </div>
         )}
       </div>
-      <button className="locate" onClick={onLocate} disabled={locating}>{locating ? 'Locating…' : 'Use my location'}</button>
+      <button className="locate" onClick={onLocate} disabled={locating} title="Use my current location">
+        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+          <circle cx="10" cy="10" r="3" fill="none" stroke="currentColor" strokeWidth="1.7" />
+          <path d="M10 2v3M10 15v3M2 10h3M15 10h3" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+        </svg>
+        <span>{locating ? 'Locating…' : 'Near me'}</span>
+      </button>
     </div>
   )
 }

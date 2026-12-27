@@ -35,6 +35,8 @@ export function solarPosition(ms: number, lat: number, lon: number) {
   return { elevation, azimuth, hourAngle: ha }
 }
 
+export type SunMode = 'sunset' | 'sunrise'
+
 /** First time in (from, to) at which the sun sinks through `elev`; assumes it is descending there. */
 export function descentTime(elev: number, from: number, to: number, lat: number, lon: number): number | null {
   const at = (t: number) => solarPosition(t, lat, lon).elevation
@@ -55,19 +57,60 @@ export function descentTime(elev: number, from: number, to: number, lat: number,
   return null
 }
 
+/** First time in (from, to) at which the sun climbs through `elev`; assumes it is ascending there. */
+export function ascentTime(elev: number, from: number, to: number, lat: number, lon: number): number | null {
+  const at = (t: number) => solarPosition(t, lat, lon).elevation
+  if (at(from) >= elev) return null
+  const step = 5 * MIN
+  for (let t = from; t < to; t += step) {
+    if (at(t + step) >= elev) {
+      let a = t
+      let b = t + step
+      while (b - a > 500) {
+        const m = (a + b) / 2
+        if (at(m) < elev) a = m
+        else b = m
+      }
+      return (a + b) / 2
+    }
+  }
+  return null
+}
+
 export interface SunEvents {
+  mode: SunMode
   noon: number
-  golden: number // sun at 6°, or solar noon if it never climbs that high
-  touch: number // lower edge meets the horizon
-  sunset: number
+  golden: number // +6° (golden hour start for sunset, end for sunrise)
+  touch: number // -0.3° (lower edge meets/clears the horizon)
+  sunset: number // -0.833° (horizon crossing: sunset or sunrise instant)
   blueStart: number | null // -4°
-  dusk: number | null // -6°, null where twilight never ends
+  dusk: number | null // -6° (civil dusk for sunset, civil dawn for sunrise)
   azimuth: number
 }
 
 /** `localNoon` is 12:00 civil time on the wanted date, which keeps dates right near the date line. */
-export function sunEvents(localNoon: number, lat: number, lon: number): SunEvents | null {
+export function sunEvents(localNoon: number, lat: number, lon: number, mode: SunMode = 'sunset'): SunEvents | null {
   const noon = localNoon - (solarPosition(localNoon, lat, lon).hourAngle / 15) * HOUR
+  if (mode === 'sunrise') {
+    const start = noon - 12 * HOUR
+    const up = (e: number, from = start) => ascentTime(e, from, noon, lat, lon)
+    const dusk = up(-6)
+    const blueStart = up(-4, dusk ?? start)
+    const sunrise = up(SUNSET_ELEV, blueStart ?? dusk ?? start)
+    if (sunrise === null) return null
+    const touch = up(-0.3, sunrise) ?? sunrise + 3 * MIN
+    const golden = up(6, touch) ?? noon
+    return {
+      mode,
+      noon,
+      golden,
+      touch,
+      sunset: sunrise,
+      blueStart,
+      dusk,
+      azimuth: solarPosition(sunrise, lat, lon).azimuth,
+    }
+  }
   const end = noon + 12 * HOUR
   const down = (e: number, from = noon) => descentTime(e, from, end, lat, lon)
   const golden = down(6) ?? noon
@@ -77,6 +120,7 @@ export function sunEvents(localNoon: number, lat: number, lon: number): SunEvent
   const blueStart = down(-4, sunset)
   const dusk = blueStart === null ? null : down(-6, blueStart)
   return {
+    mode,
     noon,
     golden,
     touch: touch ?? sunset - 3 * MIN,

@@ -8,14 +8,14 @@ const mix = (a: RGB, b: RGB, t: number): RGB => [0, 1, 2].map((i) => a[i] + (b[i
 
 // Clear-sky colors by geometric sun elevation: overhead, middle, horizon toward the sun.
 const KEYS: [number, RGB, RGB, RGB][] = [
-  [10, hex('#4a82c4'), hex('#94bbdf'), hex('#dfe6e2')],
-  [5, hex('#4a7cba'), hex('#a3bcd3'), hex('#f6dfae')],
-  [1.5, hex('#466fa9'), hex('#c2b8b6'), hex('#ffc377')],
-  [-0.8, hex('#3f6096'), hex('#cba298'), hex('#ff9a4e')],
-  [-2.5, hex('#324b80'), hex('#a5819a'), hex('#fb7a41')],
-  [-4, hex('#243766'), hex('#665f91'), hex('#dc6142')],
-  [-6, hex('#162446'), hex('#323d6c'), hex('#8e4a55')],
-  [-9, hex('#0b142b'), hex('#141f41'), hex('#2c2f54')],
+  [10, hex('#2f64ad'), hex('#7caad8'), hex('#e8e4d8')],
+  [5, hex('#2a569c'), hex('#8daec9'), hex('#f9d89c')],
+  [1.5, hex('#234484'), hex('#a897ad'), hex('#ffb463')],
+  [-0.8, hex('#1a3066'), hex('#a4738e'), hex('#ff7b3b')],
+  [-2.5, hex('#13214c'), hex('#79517f'), hex('#f35a38')],
+  [-4, hex('#0d1739'), hex('#453d72'), hex('#c84644')],
+  [-6, hex('#080f27'), hex('#212754'), hex('#6e364c')],
+  [-9, hex('#040814'), hex('#0b1128'), hex('#1d203d')],
 ]
 export function palette(e: number) {
   if (e >= KEYS[0][0]) return KEYS[0].slice(1) as RGB[]
@@ -36,22 +36,25 @@ uniform float uCov[18], uLit[18], uRed[18];
 uniform float uDist[6];
 out vec4 o;
 const float RAD = 0.01745329;
+const mat2 ROT = mat2(0.8, 0.6, -0.6, 0.8);
 
 float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float noise(vec2 p){
-  vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
-  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y);
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * f * (f * (f * 6. - 15.) + 10.);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
 }
-// Octaves finer than a pixel are averaged out, which stops shimmer near the horizon.
+// Rotated domain-warped FBM; octaves finer than a pixel average out to prevent horizon shimmer.
 vec2 fbm(vec2 p, float foot){
   float s = 0., a = .5, kept = 0., f = 1.;
   for (int i = 0; i < 6; i++) {
-    float w = 1. - smoothstep(.35, 1.1, foot * f);
-    if (w > .001) { s += a * mix(.5, noise(p * f + float(i) * 17.3), w); kept += a * w; }
+    float w = 1. - smoothstep(.32, 1.15, foot * f);
+    if (w > .001) { s += a * mix(.5, noise(p + float(i) * 17.3), w); kept += a * w; }
     else { s += a * .5; }
-    f *= 2.07; a *= .52;
+    p = ROT * p * 2.04 + vec2(13.1, 7.7);
+    f *= 2.04; a *= .51;
   }
-  return vec2(s / 1.02, kept / 1.02);
+  return vec2(s / 1.01, kept / 1.01);
 }
 float along(float a[18], int layer, float d){
   int b = layer * 6;
@@ -60,68 +63,92 @@ float along(float a[18], int layer, float d){
   return a[b+5];
 }
 vec3 clearSky(float el, float az){
-  float side = smoothstep(4., 70., abs(az));
-  vec3 hor = mix(uHor, uMid, side * .75);
-  hor = mix(mix(uMid, uTop, .35), hor, .25 + .75 * uGlow);
-  vec3 c = mix(hor, uMid, smoothstep(0., 11., el));
-  c = mix(c, uTop, smoothstep(6., 34., el));
-  float dull = smoothstep(.12, .9, uHaze);
-  vec3 murk = mix(vec3(dot(hor, vec3(.33))), hor, .55) * vec3(1.02, .97, .9);
-  return mix(c, murk, dull * (1. - smoothstep(2., 34., el) * .65));
+  float side = smoothstep(3., 78., abs(az));
+  vec3 hor = mix(uHor, uMid, side * .68);
+  // Warm coastal/atmospheric scattering enriches horizon tint before heavy smog dulls it.
+  float warmHaze = smoothstep(.18, .6, uHaze) * (1. - smoothstep(.75, 1.4, uHaze));
+  hor = mix(hor, hor * vec3(1.12, .88, .72), warmHaze * .45);
+  hor = mix(mix(uMid, uTop, .38), hor, .28 + .72 * uGlow);
+  vec3 c = mix(hor, uMid, smoothstep(0., 10.5, el));
+  c = mix(c, uTop, smoothstep(5.5, 32., el));
+  // Subtle horizon brightening band right above the waterline.
+  c += hor * exp(-el * .42) * (.16 + .22 * uGlow) * (1. - side * .55);
+  float murkAmt = smoothstep(.65, 1.45, uHaze);
+  vec3 murk = mix(vec3(dot(hor, vec3(.33))), hor, .52) * vec3(1.04, .94, .84);
+  return mix(c, murk, murkAmt * (1. - smoothstep(2., 30., el) * .65));
 }
 vec3 litColor(float red){
-  vec3 gold = vec3(1., .87, .66), orange = vec3(1., .5, .3), crimson = vec3(.97, .3, .33);
+  vec3 gold = vec3(1.15, .90, .62), orange = vec3(1.18, .50, .28), crimson = vec3(1.12, .24, .34);
   return red < .5 ? mix(gold, orange, red * 2.) : mix(orange, crimson, red * 2. - 1.);
 }
-vec3 clouds(vec3 col, vec3 base, int layer, float H, float tEl, float sAz, float cAz, float az){
+vec3 clouds(vec3 col, vec3 base, int layer, float H, float tEl, float sAz, float cAz, float az, float rSun, vec3 sunCol){
   if ((layer == 0 && uHasLayer.x < .5) || (layer == 1 && uHasLayer.y < .5) || (layer == 2 && uHasLayer.z < .5)) return col;
   float d = KRV * (sqrt(tEl*tEl + 2.*H/KRV) - tEl);
   vec2 p = vec2(sAz * d, cAz * d);
-  vec2 q = layer == 2 ? vec2(p.x * .035 + p.y * .02, p.y * .075 - p.x * .02)
-         : layer == 1 ? p * .17 : p * vec2(.16, .2);
-  q += uSeed + float(layer) * 31.;
+  vec2 q = layer == 2 ? vec2(p.x * .028 + p.y * .018, p.y * .085 - p.x * .025)
+         : layer == 1 ? vec2(p.x * .13, p.y * .17)
+         : p * vec2(.14, .21);
+  q += uSeed + float(layer) * 31.7;
   vec2 fw = fwidth(q);
   float cover = along(uCov, layer, d);
   if (cover <= .001) return col;
   float foot = max(fw.x, fw.y);
-  if (layer == 2) q += .9 * (noise(q * .8) - .5);
+  // Domain warp for organic windswept wisps and soft convective billows.
+  if (layer == 2) q += vec2(noise(q * .75) - .5, (noise(q * .75 + 9.2) - .5) * .6) * 1.15;
+  else if (layer == 1) q += (noise(q * .55 + 4.1) - .5) * .65;
   vec2 n = fbm(q, foot);
-  float th = mix(.74, .2, pow(cover, .85));
-  float soft = layer == 2 ? .3 : layer == 1 ? .16 : .13;
-  float a = smoothstep(th - soft * .4, th + soft, n.x);
-  a = mix(cover, a, smoothstep(.25, .8, n.y)) * smoothstep(0., .07, cover);
-  a = mix(a, 1., smoothstep(.93, 1., cover) * .8);
-  float thick = smoothstep(th, th + .35, n.x);
-  float lit = along(uLit, layer, d) * (1. - .45 * smoothstep(8., 60., abs(az)));
+  float th = mix(.74, .19, pow(cover, .85));
+  float soft = layer == 2 ? .32 : layer == 1 ? .18 : .14;
+  float a = smoothstep(th - soft * .45, th + soft, n.x);
+  a = mix(cover, a, smoothstep(.22, .78, n.y)) * smoothstep(0., .06, cover);
+  a = mix(a, 1., smoothstep(.93, 1., cover) * .82);
+  float thick = smoothstep(th, th + .36, n.x);
+  float edge = (1. - thick) * smoothstep(0., .35, a);
+  float lit = along(uLit, layer, d) * (1. - .38 * smoothstep(10., 68., abs(az)));
   float red = along(uRed, layer, d);
-  // Before sunset light comes from above, so the undersides of thick cloud stay darker.
-  float under = smoothstep(3., -1., uSun);
-  vec3 shade = mix(uTop, uMid, .45) * (layer == 0 ? .62 : .82) * mix(1., .8, thick);
-  shade = mix(shade, vec3(dot(shade, vec3(.33))), .35);
-  float bright = lit * mix(1. - thick * .65, .72 + .28 * thick, under) * (layer == 2 ? 1. : .92);
-  // Light adds to the cloud; blending toward it would turn orange over blue into olive.
-  float dim = exp(-uHaze * 1.7);
-  vec3 glow = litColor(max(red, under * .5)) * mix(1., .9, thick);
-  vec3 c = shade * (1. - .75 * bright * dim) + glow * bright * dim * mix(.8, .95, under);
-  c = mix(c, base, smoothstep(90., 420., d) * .55); // distance softens contrast
-  return mix(col, c, a * (layer == 2 ? .8 : .97));
+  float under = smoothstep(2.5, -1.2, uSun);
+  vec3 shade = mix(uTop, uMid, .42) * (layer == 0 ? .52 : layer == 1 ? .74 : .86) * mix(1., .76, thick);
+  shade = mix(shade, vec3(dot(shade, vec3(.33))), .28);
+  float bright = lit * mix(1. - thick * .62, .76 + .24 * thick, under) * (layer == 2 ? 1.08 : .96);
+  float dim = exp(-uHaze * .85);
+  vec3 glow = litColor(max(red, under * .48)) * mix(1.06, .88, thick);
+  // Mie silver-lining forward scattering on cloud rims near the sun.
+  float rim = exp(-rSun * .18) * edge * (.22 + .78 * uSunVis) * smoothstep(-3.5, 2., uSun) * .65;
+  vec3 c = shade * (1. - .72 * bright * dim) + glow * bright * dim * mix(.82, 1.05, under) + sunCol * rim;
+  c = mix(c, base, smoothstep(85., 390., d) * .56);
+  return mix(col, c, a * (layer == 2 ? .82 : .97));
 }
-vec3 sky(float el, float az){
+vec3 aces(vec3 x){
+  return clamp((x * (2.51 * x + .03)) / (x * (2.43 * x + .59) + .14), 0., 1.);
+}
+vec3 sky(float el, float az, bool showStars){
   vec3 base = clearSky(el, az);
   vec3 c = base;
-  float r = length(vec2(az * cos(el*RAD), (el - uSun) * 1.05));
-  float up = smoothstep(-5., 0., uSun);
-  vec3 sunCol = mix(vec3(1., .42, .16), vec3(1., .93, .74), smoothstep(-.5, 7., uSun) * (1. - .7 * smoothstep(.1, .6, uHaze)));
-  c += sunCol * (exp(-r * .3) * .34 + exp(-r * 1.2) * .3) * up * (.25 + .75 * uSunVis) * (.35 + .65 * uGlow);
+  if (showStars && uSun < -3.2 && el > 5.) {
+    float night = smoothstep(-3.2, -7.5, uSun) * smoothstep(5., 20., el);
+    vec2 cell = floor(vec2(az, el) * 4.5);
+    vec2 f = fract(vec2(az, el) * 4.5) - .5;
+    float h = hash(cell);
+    if (h > .965) c += vec3(.85, .90, 1.) * smoothstep(.22, 0., length(f)) * night * (h - .965) * 26.;
+  }
+  // Subtle atmospheric flattening of the solar disc right at the horizon.
+  float squash = mix(1.18, 1.0, smoothstep(0., 3.5, uSun));
+  float r = length(vec2(az * cos(el * RAD), (el - uSun) * squash));
+  float up = smoothstep(-5.5, .5, uSun);
+  vec3 sunCol = mix(vec3(1.15, .36, .14), vec3(1.15, .94, .72), smoothstep(-.5, 7., uSun) * (1. - .55 * smoothstep(.15, .85, uHaze)));
+  // Multi-scale Mie aureole + horizon glow.
+  float halo = exp(-r * .22) * .32 + exp(-r * .85) * .38 + exp(-r * 3.2) * .42;
+  c += sunCol * halo * up * (.22 + .78 * uSunVis) * (.32 + .68 * uGlow);
   float tEl = tan(max(el, 0.02) * RAD);
   float sAz = sin(az * RAD), cAz = cos(az * RAD);
-  c = clouds(c, base, 2, 9., tEl, sAz, cAz, az);
-  c = clouds(c, base, 1, 4.2, tEl, sAz, cAz, az);
-  float disc = smoothstep(.5, .42, r) * uDisc;
-  vec3 face = mix(vec3(1., .8, .5), sunCol, smoothstep(.15, .5, uHaze) * .8);
+  c = clouds(c, base, 2, 9., tEl, sAz, cAz, az, r, sunCol);
+  c = clouds(c, base, 1, 4.2, tEl, sAz, cAz, az, r, sunCol);
+  float disc = smoothstep(.50, .40, r) * uDisc;
+  float limb = mix(.78, 1.18, smoothstep(.48, .0, r));
+  vec3 face = mix(vec3(1.35, .92, .56), sunCol * 1.15, smoothstep(.2, .85, uHaze) * .72) * limb;
   c = mix(c, face, disc);
-  c = clouds(c, base, 0, 1.3, tEl, sAz, cAz, az);
-  c = mix(c, face, disc * uSunVis * .85);
+  c = clouds(c, base, 0, 1.3, tEl, sAz, cAz, az, r, sunCol);
+  c = mix(c, face, disc * uSunVis * .88);
   return c;
 }
 void main(){
@@ -130,14 +157,22 @@ void main(){
   float az = (gl_FragCoord.x - uRes.x * .5) / uRes.y * uFov;
   vec3 c;
   if (el >= 0.) {
-    c = sky(el + .02, az);
+    c = sky(el + .02, az, true);
   } else {
-    vec3 sea = sky(-el * 2.5 + .3, az) * .42 + uTop * .06;
-    float path = exp(-abs(az) * .9) * uSunVis * smoothstep(-1., 1., uSun);
-    sea += uHor * path * (.35 + .5 * noise(vec2(az * 9., el * 60.)));
-    c = el > -.12 ? mix(sky(-el + .02, az) * .7, sea, smoothstep(0., -.12, el)) : sea;
+    float depth = -el;
+    float rip = (noise(vec2(az * 6.5, depth * 42. + uSeed)) - .5) * .42
+              + (noise(vec2(az * 18. + 3.1, depth * 110. - uSeed * 1.3)) - .5) * .18;
+    float fresnel = mix(.34, .64, exp(-depth * 1.4));
+    vec3 refl = sky(depth * 2.1 + .25 + rip * .35, az + rip * .7, false);
+    vec3 sea = refl * fresnel + uTop * .05;
+    // Sparkling sun glitter path over water ripples.
+    float spec = pow(max(0., .5 + rip * 1.4), 3.2);
+    float path = exp(-abs(az) * (.55 + depth * .22)) * uSunVis * smoothstep(-1.5, 1.5, uSun);
+    sea += mix(uHor, vec3(1.2, .82, .48), .5) * path * (.25 + 1.15 * spec);
+    c = el > -.14 ? mix(sky(-el + .02, az, false) * .72, sea, smoothstep(0., -.14, el)) : sea;
   }
-  c += (hash(gl_FragCoord.xy) - .5) / 160.;
+  c = aces(c);
+  c += (hash(gl_FragCoord.xy) - .5) / 150.;
   o = vec4(c, 1.);
 }`.replace(/KRV/g, KR.toFixed(1))
 

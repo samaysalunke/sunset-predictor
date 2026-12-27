@@ -79,7 +79,23 @@ describe('outcomes', () => {
     expect(e.best).not.toBeNull()
     expect(run(uniform({ low: 1 })).best).toBeNull()
   })
-  it('heavy aerosol → haze', () => expect(run(uniform({ aod: 0.7 })).outcome).toBe('haze'))
+  it('heavy aerosol → haze, moderate coastal aerosol stays clean', () => {
+    expect(run(uniform({ aod: 0.7 })).outcome).toBe('haze')
+    expect(run(uniform({ aod: 0.55 })).outcome).toBe('clean')
+  })
+  it('supports sunrise mode with pre-sunrise afterglow and eastward azimuth', () => {
+    const rise = sunEvents(Date.UTC(2026, 11, 26, 12), LAT, LON, 'sunrise')!
+    expect(rise.azimuth).toBeGreaterThan(110)
+    expect(rise.azimuth).toBeLessThan(125)
+    expect(rise.dusk!).toBeLessThan(rise.sunset)
+    expect(rise.golden).toBeGreaterThan(rise.sunset)
+    const e = predictEvening(() => uniform({ high: 0.5 }), rise, LAT, LON, 0)!
+    expect(e.outcome).toBe('afterglow')
+    expect(e.peak.to).toBeLessThanOrEqual(rise.sunset)
+    expect(e.quality).toBeGreaterThan(70)
+    expect(e.swatches).toHaveLength(5)
+    e.phases.slice(1).forEach((x, i) => expect(x.from - e.phases[i].to).toBeLessThan(90_000))
+  })
   it('deck that breaks up before sunset → clearing', () => {
     expect(run((t) => uniform({ low: t < ev.sunset - 1.5 * HOUR ? 0.95 : 0.1, high: 0.3 })).outcome).toBe('clearing')
   })
