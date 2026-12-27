@@ -11,23 +11,31 @@ export const Sky = memo(function Sky({ state, seed, label, className }: { state:
   const paint = useRef(() => {
     cancelAnimationFrame(frame.current)
     frame.current = requestAnimationFrame(() => {
-      if (ref.current) drawSky(ref.current, latest.current.state, latest.current.seed)
+      const el = ref.current
+      if (!el || !el.clientWidth || !el.clientHeight) return
+      const scale = Math.min(devicePixelRatio, 1.5)
+      const w = Math.round(el.clientWidth * scale)
+      const h = Math.round(el.clientHeight * scale)
+      if (el.width !== w || el.height !== h) { el.width = w; el.height = h }
+      drawSky(el, latest.current.state, latest.current.seed)
     })
   }).current
 
   useEffect(paint, [state, seed, paint])
   useEffect(() => {
     const el = ref.current!
-    const ro = new ResizeObserver(() => {
-      const scale = Math.min(devicePixelRatio, 1.5)
-      const w = Math.round(el.clientWidth * scale)
-      const h = Math.round(el.clientHeight * scale)
-      if (el.width !== w || el.height !== h) { el.width = w; el.height = h }
-      paint()
-    })
+    const ro = new ResizeObserver(() => paint())
     ro.observe(el)
     return () => { ro.disconnect(); cancelAnimationFrame(frame.current) }
   }, [paint])
 
-  return <canvas ref={ref} role="img" aria-label={label} className={className} />
+  return (
+    <canvas
+      ref={ref}
+      role={label ? 'img' : undefined}
+      aria-label={label || undefined}
+      aria-hidden={label ? undefined : true}
+      className={className}
+    />
+  )
 })

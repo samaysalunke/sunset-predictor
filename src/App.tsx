@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BurnChart, CorridorChart } from './Corridor'
 import { CorridorMap } from './CorridorMap'
 import { DIST, OUTCOMES, corridorHaze, predictEvening, skyState, type Corridor, type Evening } from './model'
@@ -10,6 +10,7 @@ import { fetchDualAtmosphere, type DualAtmosphere, type Place } from './weather'
 
 const DAYS = 7
 const STORE = 'sunset-place'
+const DEFAULT_ACCENT = '#ff9457'
 const SUGGESTED: Place[] = [
   { name: 'Goa', region: 'India', lat: 15.30, lon: 74.09, tz: 'Asia/Kolkata' },
   { name: 'Lisbon', region: 'Portugal', lat: 38.73, lon: -9.15, tz: 'Europe/Lisbon' },
@@ -24,6 +25,7 @@ interface Slot {
   noon: number
   offset: number
   label: string
+  shortDay: string
   events: SunEvents
   evening: Evening | null
 }
@@ -61,54 +63,114 @@ function listUpcomingSlots(place: Place, tz: string, now: number, atm: DualAtmos
       const ev = sunEvents(noon, place.lat, place.lon, mode)
       if (!ev) continue
       const cutoff = mode === 'sunrise'
-        ? ev.golden + 20 * MIN
-        : (ev.dusk ?? ev.sunset + HOUR) + 15 * MIN
+        ? Math.min(ev.golden, ev.sunset + 75 * MIN)
+        : Math.min(ev.dusk ?? ev.sunset + 60 * MIN, ev.sunset + 90 * MIN)
       if (now > cutoff) continue
       const evening = atm
         ? predictEvening(mode === 'sunrise' ? atm.sunrise : atm.sunset, ev, place.lat, place.lon, i)
         : null
+      const wd = weekday(noon, tz)
       const label = i === 0
         ? (mode === 'sunrise' ? 'This morning' : 'Tonight')
         : i === 1
           ? (mode === 'sunrise' ? 'Tomorrow morning' : 'Tomorrow evening')
-          : `${weekday(noon, tz)} ${mode === 'sunrise' ? 'morning' : 'evening'}`
-      out.push({ id: `${noon}-${mode}`, mode, noon, offset: i, label, events: ev, evening })
+          : `${wd} ${mode === 'sunrise' ? 'morning' : 'evening'}`
+      const shortDay = i === 0 ? 'Today' : i === 1 ? 'Tmrw' : wd.slice(0, 3)
+      out.push({ id: `${noon}-${mode}`, mode, noon, offset: i, label, shortDay, events: ev, evening })
     }
   }
   out.sort((a, b) => a.events.sunset - b.events.sunset)
   return out
 }
 
-const loadPlace = (): Place | null => {
+function placeFromUrl(): Place | null {
+  try {
+    const q = new URLSearchParams(window.location.search)
+    const lat = Number(q.get('lat'))
+    const lon = Number(q.get('lon'))
+    if (!q.has('lat') || !q.has('lon') || !Number.isFinite(lat) || !Number.isFinite(lon)) return null
+    if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null
+    const name = q.get('name')?.trim() || `${lat.toFixed(2)}, ${lon.toFixed(2)}`
+    const region = q.get('region')?.trim() || undefined
+    return { name, region, lat, lon }
+  } catch { return null }
+}
+
+function loadInitialPlace(): Place | null {
+  const fromUrl = placeFromUrl()
+  if (fromUrl) return fromUrl
   try {
     const p = JSON.parse(localStorage.getItem(STORE) ?? 'null')
     return p && Number.isFinite(p.lat) && Number.isFinite(p.lon) && typeof p.name === 'string' ? p : null
   } catch { return null }
 }
 
+function placeUrl(p: Place): string {
+  const url = new URL(window.location.href)
+  url.searchParams.set('lat', p.lat.toFixed(3))
+  url.searchParams.set('lon', p.lon.toFixed(3))
+  url.searchParams.set('name', p.name)
+  if (p.region) url.searchParams.set('region', p.region)
+  else url.searchParams.delete('region')
+  return url.toString()
+}
+
+function syncPlaceUrl(p: Place | null) {
+  try {
+    const url = new URL(window.location.href)
+    if (p) {
+      url.searchParams.set('lat', p.lat.toFixed(3))
+      url.searchParams.set('lon', p.lon.toFixed(3))
+      url.searchParams.set('name', p.name)
+      if (p.region) url.searchParams.set('region', p.region)
+      else url.searchParams.delete('region')
+    } else {
+      url.searchParams.delete('lat')
+      url.searchParams.delete('lon')
+      url.searchParams.delete('name')
+      url.searchParams.delete('region')
+    }
+    window.history.replaceState(null, '', url)
+  } catch { /* ignore history restrictions */ }
+}
+
 type Load = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; atmosphere: DualAtmosphere }
 
 export function App() {
-  const [place, setPlace] = useState<Place | null>(loadPlace)
+  const [place, setPlace] = useState<Place | null>(loadInitialPlace)
   const [load, setLoad] = useState<Load>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [now, setNow] = useState(Date.now)
   const [clockNow, setClockNow] = useState(Date.now)
   const [locating, setLocating] = useState(false)
   const [notice, setNotice] = useState('')
+  const loadedPlaceKey = useRef('')
 
   const choose = useCallback((p: Place) => {
     setNotice('')
-    setLoad({ status: 'loading' })
+    const key = `${p.lat.toFixed(3)},${p.lon.toFixed(3)}`
+    if (key !== loadedPlaceKey.current) setLoad({ status: 'loading' })
     setAttempt(0)
     const cur = Date.now()
     setNow(cur)
     setClockNow(cur)
     setPlace(p)
+    syncPlaceUrl(p)
+    window.scrollTo({ top: 0, behavior: 'auto' })
     try { localStorage.setItem(STORE, JSON.stringify(p)) } catch { /* private mode */ }
   }, [])
 
+  const goHome = useCallback(() => {
+    setNotice('')
+    setPlace(null)
+    syncPlaceUrl(null)
+    document.documentElement.style.setProperty('--accent', DEFAULT_ACCENT)
+    window.scrollTo({ top: 0, behavior: 'auto' })
+    try { localStorage.removeItem(STORE) } catch { /* private mode */ }
+  }, [])
+
   const locate = () => {
+    setNotice('')
     if (!navigator.geolocation) { setNotice('This browser can’t share a location. Search for a place instead.'); return }
     setLocating(true)
     navigator.geolocation.getCurrentPosition(
@@ -128,14 +190,28 @@ export function App() {
   }
 
   useEffect(() => {
+    document.title = place ? `${place.name} · Sunset Predictor` : 'Sunset Predictor'
+  }, [place])
+
+  useEffect(() => {
     if (!place) return
     const ctl = new AbortController()
+    const key = `${place.lat.toFixed(3)},${place.lon.toFixed(3)}`
+    const isPlaceChange = key !== loadedPlaceKey.current
     const guessTz = place.tz ?? 'UTC'
     const { sunsetAz, sunriseAz } = sampleAzimuths(place, guessTz, Date.now())
-    setLoad({ status: 'loading' })
+    // Keep existing forecast mounted during background stale refreshes (stale-while-revalidate).
+    if (isPlaceChange) setLoad({ status: 'loading' })
     fetchDualAtmosphere(place, sunsetAz, sunriseAz, ctl.signal, attempt > 0).then(
-      (atmosphere) => setLoad({ status: 'ready', atmosphere }),
-      () => { if (!ctl.signal.aborted) setLoad({ status: 'error', message: 'The cloud forecast couldn’t be loaded.' }) },
+      (atmosphere) => {
+        loadedPlaceKey.current = key
+        setLoad({ status: 'ready', atmosphere })
+      },
+      () => {
+        if (!ctl.signal.aborted && isPlaceChange) {
+          setLoad({ status: 'error', message: 'The cloud forecast couldn’t be loaded.' })
+        }
+      },
     )
     return () => ctl.abort()
   }, [place, attempt])
@@ -152,7 +228,6 @@ export function App() {
     return listUpcomingSlots(place, tz, now, load.status === 'ready' ? load.atmosphere : null)
   }, [place, load, tz, now])
 
-  // Refresh stale forecasts (>30 min) or advance automatically when the current event ends.
   const latestCtx = useRef({ place, tz, firstId: slots[0]?.id ?? '' })
   latestCtx.current = { place, tz, firstId: slots[0]?.id ?? '' }
   useEffect(() => {
@@ -180,7 +255,7 @@ export function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <p className="brand">
+        <button type="button" className="brand" onClick={goHome} title="Back to featured spots">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
             <defs>
               <linearGradient id="sunMark" x1="0" y1="0" x2="0" y2="1">
@@ -193,10 +268,15 @@ export function App() {
             <path d="M6.5 20.5h11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" opacity="0.35" />
           </svg>
           <span>Sunset Predictor</span>
-        </p>
+        </button>
         <Search onPick={choose} onLocate={locate} locating={locating} />
       </header>
-      {notice && <p className="notice" role="alert">{notice}</p>}
+      {notice && (
+        <div className="notice" role="alert">
+          <p>{notice}</p>
+          <button type="button" className="notice-close" aria-label="Dismiss notice" onClick={() => setNotice('')}>×</button>
+        </div>
+      )}
       {!place ? <Welcome onPick={choose} />
         : load.status === 'ready' && slots.some((s) => s.evening)
           ? <Forecast key={`${place.lat},${place.lon}`} place={place} slots={slots} tz={tz} airQuality={load.atmosphere.airQuality} clockNow={clockNow} />
@@ -230,7 +310,7 @@ function Welcome({ onPick }: { onPick: (p: Place) => void }) {
             <p className="lede">We trace sunlight 240 km across three cloud layers along the exact solar bearing—automatically tracking whichever sunrise or sunset comes next and letting you scrub straight into the future.</p>
             <div className="chips">
               {SUGGESTED.map((p) => (
-                <button key={p.name} onClick={() => onPick(p)}>
+                <button type="button" key={p.name} onClick={() => onPick(p)}>
                   <strong>{p.name}</strong> <span>{p.region}</span>
                 </button>
               ))}
@@ -258,7 +338,7 @@ function Waiting({ place, load, slots, tz, tzKnown, retry }: { place: Place; loa
           : <>
               <h1>{load.status === 'error' ? load.message : 'There’s no cloud forecast for this spot'}</h1>
               <p className="lede">{sun} {load.status === 'error' && 'Check your connection and try again.'}</p>
-              <button className="primary" onClick={retry}>Try again</button>
+              <button type="button" className="primary" onClick={retry}>Try again</button>
             </>}
       </div>
     </main>
@@ -266,12 +346,17 @@ function Waiting({ place, load, slots, tz, tzKnown, retry }: { place: Place; loa
 }
 
 function Forecast({ place, slots, tz, airQuality, clockNow }: { place: Place; slots: Slot[]; tz: string; airQuality: boolean; clockNow: number }) {
-  const [picked, setPicked] = useState(() => slots.findIndex((s) => s.evening))
+  const firstValid = slots.find((s) => s.evening)?.id ?? ''
+  const [pickedId, setPickedId] = useState(firstValid)
   const [filter, setFilter] = useState<'all' | 'sunset' | 'sunrise'>('all')
-  const index = slots[picked]?.evening ? picked : slots.findIndex((s) => s.evening)
+  const [announce, setAnnounce] = useState('')
+  const index = useMemo(() => {
+    const idx = slots.findIndex((s) => s.id === pickedId && s.evening)
+    return idx >= 0 ? idx : slots.findIndex((s) => s.evening)
+  }, [slots, pickedId])
   const slot = slots[index]
   const best = useMemo(
-    () => slots.reduce((b, s, i) => (s.evening && s.evening.score > (slots[b].evening?.score ?? -1) ? i : b), index),
+    () => slots.reduce((b, s, i) => (s.evening && s.evening.quality > (slots[b].evening?.quality ?? -1) ? i : b), index),
     [slots, index],
   )
   const slotStates = useMemo(
@@ -279,14 +364,29 @@ function Forecast({ place, slots, tz, airQuality, clockNow }: { place: Place; sl
     [slots],
   )
   const top = useRef<HTMLElement>(null)
-  const accent = slot.evening?.accent ?? '#ff9d5c'
+  const accent = slot.evening?.accent ?? DEFAULT_ACCENT
+
+  // Sync dynamic forecast accent onto :root so body ambient glow and focus rings match tonight's sky.
+  useEffect(() => {
+    document.documentElement.style.setProperty('--accent', accent)
+    return () => { document.documentElement.style.setProperty('--accent', DEFAULT_ACCENT) }
+  }, [accent])
+
+  const scrollToHero = useCallback(() => {
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
+    top.current?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth' })
+  }, [])
 
   const selectSlot = useCallback((i: number, scroll = false) => {
-    setPicked(i)
+    const next = slots[i]
+    if (!next?.evening) return
+    setPickedId(next.id)
+    setAnnounce(`Showing ${next.label} ${next.mode}`)
     if (scroll) {
-      top.current?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+      scrollToHero()
+      top.current?.focus({ preventScroll: true })
     }
-  }, [])
+  }, [slots, scrollToHero])
 
   const prevIdx = useMemo(() => {
     for (let i = index - 1; i >= 0; i--) if (slots[i].evening) return i
@@ -303,7 +403,8 @@ function Forecast({ place, slots, tz, airQuality, clockNow }: { place: Place; sl
   )
 
   return (
-    <main ref={top} style={{ '--accent': accent } as CSSProperties}>
+    <main ref={top} tabIndex={-1} className="forecast-main">
+      <div className="sr-only" role="status" aria-live="polite">{announce}</div>
       <SlotView
         key={slot.id}
         place={place}
@@ -317,6 +418,7 @@ function Forecast({ place, slots, tz, airQuality, clockNow }: { place: Place; sl
         nextSlot={nextIdx >= 0 ? slots[nextIdx] : null}
         onPrev={prevIdx >= 0 ? () => selectSlot(prevIdx) : undefined}
         onNext={nextIdx >= 0 ? () => selectSlot(nextIdx) : undefined}
+        onJumpToSky={scrollToHero}
       />
 
       <section className="wrap week-section" aria-labelledby="week">
@@ -334,11 +436,11 @@ function Forecast({ place, slots, tz, airQuality, clockNow }: { place: Place; sl
         <ol className="week">
           {visibleSlots.map(({ s, i }) => (
             <li key={s.id}>
-              <button disabled={!s.evening} aria-pressed={i === index} className="glass week-card" onClick={() => selectSlot(i, true)}>
+              <button type="button" disabled={!s.evening} aria-pressed={i === index} className="glass week-card" onClick={() => selectSlot(i, true)}>
                 <div className="week-thumb">
                   {slotStates[i] ? <Sky state={slotStates[i]!} seed={i} label="" /> : <div className="blank" />}
                   {s.evening && (
-                    <span className="score-chip" style={{ '--chip': s.evening.accent } as CSSProperties}>
+                    <span className="score-chip" style={{ borderColor: s.evening.accent }}>
                       {s.evening.quality}
                     </span>
                   )}
@@ -370,7 +472,7 @@ function Forecast({ place, slots, tz, airQuality, clockNow }: { place: Place; sl
 }
 
 function SlotView({
-  place, slot, tz, index, isCurrent, airQuality, clockNow, prevSlot, nextSlot, onPrev, onNext,
+  place, slot, tz, index, isCurrent, airQuality, clockNow, prevSlot, nextSlot, onPrev, onNext, onJumpToSky,
 }: {
   place: Place
   slot: Slot
@@ -383,28 +485,31 @@ function SlotView({
   nextSlot: Slot | null
   onPrev?: () => void
   onNext?: () => void
+  onJumpToSky: () => void
 }) {
   const e = slot.evening!
   const ev = e.events
   const isRise = e.mode === 'sunrise'
   const win = eventWindow(ev, e)
 
-  // On the active/upcoming event, default to showing NOW (live sky) and let the slider move forward into the future.
   const canStartAtNow = isCurrent && clockNow <= win.end
   const hasLeadGap = canStartAtNow && clockNow < win.start - 5 * MIN
   const [zoomTwilight, setZoomTwilight] = useState(false)
+  const [followLive, setFollowLive] = useState(canStartAtNow)
+  const [copied, setCopied] = useState(false)
 
   const start = canStartAtNow && !zoomTwilight ? Math.min(clockNow, win.start) : win.start
   const end = win.end
 
   const [t, setT] = useState(() => (canStartAtNow ? Math.min(end, clockNow) : e.bestMoment))
   const [playing, setPlaying] = useState(false)
-  const at = Math.min(end, Math.max(start, t))
+  const at = followLive && canStartAtNow ? Math.min(end, clockNow) : Math.min(end, Math.max(start, t))
   const state = useMemo(() => e.stateAt(at), [e, at])
   const phase = e.phases.find((p) => at >= p.from && at < p.to)
     ?? (at < win.start ? null : e.phases[e.phases.length - 1])
 
-  const isLiveNow = isCurrent && Math.abs(at - clockNow) < 2 * MIN
+  const isLiveNow = isCurrent && (followLive || Math.abs(at - clockNow) < 2 * MIN) && canStartAtNow
+  const isBeforeTwilight = at < win.start - 15 * MIN
   const rel = Math.round((at - ev.sunset) / MIN)
   const eventWord = isRise ? 'sunrise' : 'sunset'
   const relText = rel === 0
@@ -414,6 +519,7 @@ function SlotView({
       : `${Math.abs(rel)} min ${rel < 0 ? 'before' : 'after'} ${eventWord}`
 
   const pos = (ms: number) => ((Math.min(end, Math.max(start, ms)) - start) / Math.max(1, end - start)) * 100
+  const sunPos = pos(ev.sunset)
 
   const phaseItems = useMemo(() => e.phases.map((p) => {
     const mid = p.id === 'golden'
@@ -426,7 +532,7 @@ function SlotView({
     if (!playing) return
     let raf = 0
     let prev = performance.now()
-    const duration = (end - start) > 3 * HOUR ? 18_000 : 14_000
+    const duration = (end - start) > 3 * HOUR ? 16_000 : 14_000
     const tick = (n: number) => {
       const dt = n - prev
       prev = n
@@ -441,15 +547,64 @@ function SlotView({
   const countdown = formatCountdown(ev.sunset, clockNow, isRise ? 'Sunrise' : 'Sunset')
   const peakCountdown = e.best ? formatCountdown(e.best.from, clockNow, 'Best light') : null
   const sliderStep = (end - start) > 3 * HOUR ? MIN : MIN / 4
+  const skyKind = state.elev < -6 ? 'night' : state.elev > 8 ? 'daytime' : 'live'
+
+  const setManualTime = (next: number) => {
+    setPlaying(false)
+    setFollowLive(false)
+    setT(Math.min(end, Math.max(start, next)))
+  }
 
   const jumpToNow = () => {
     setPlaying(false)
     setZoomTwilight(false)
+    setFollowLive(true)
     setT(Math.min(end, clockNow))
   }
+
   const jumpToPeak = () => {
     setPlaying(false)
+    setFollowLive(false)
+    if (hasLeadGap) setZoomTwilight(true)
     setT(e.bestMoment)
+  }
+
+  const togglePlay = () => {
+    if (playing) { setPlaying(false); return }
+    setFollowLive(false)
+    if (hasLeadGap && !zoomTwilight && at < win.start - 5 * MIN) {
+      setZoomTwilight(true)
+      setT(win.start)
+    } else if (at >= end - MIN) {
+      setT(start)
+    }
+    setPlaying(true)
+  }
+
+  const toggleZoom = () => {
+    setPlaying(false)
+    const next = !zoomTwilight
+    setZoomTwilight(next)
+    if (next && at < win.start) {
+      setFollowLive(false)
+      setT(e.bestMoment)
+    }
+  }
+
+  const sharePlace = async () => {
+    const url = placeUrl(place)
+    const title = `${place.name} · ${e.quality}/100 ${e.tier} ${isRise ? 'sunrise' : 'sunset'}`
+    try {
+      if (navigator.share) {
+        await navigator.share({ title, text: e.headline, url })
+        return
+      }
+    } catch { /* user cancelled or share unavailable */ }
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch { /* clipboard unavailable */ }
   }
 
   return (
@@ -463,16 +618,26 @@ function SlotView({
         <div className="hero-overlay wrap">
           <div className="hero-grid">
             <div className="hero-copy">
-              <div className="hero-pills">
-                <span className="pill where-pill">{place.name}{place.region && <span> · {place.region}</span>}</span>
-                <span className="pill date-pill">
-                  {isRise ? '↗' : '↘'} {slot.label}, {dayMonth(slot.noon, tz)}
-                </span>
-                {isLiveNow ? (
-                  <span className="pill live-pill"><i className="dot" aria-hidden="true" />Live now · {countdown ?? clock(at, tz)}</span>
-                ) : countdown ? (
-                  <span className="pill live-pill"><i className="dot" aria-hidden="true" />{countdown}</span>
-                ) : null}
+              <div className="hero-meta-row">
+                <p className="hero-loc">
+                  <strong>{place.name}</strong>{place.region && <span>, {place.region}</span>}
+                  <span className="sep" aria-hidden="true">·</span>
+                  <span>{isRise ? '↗' : '↘'} {slot.label}, {dayMonth(slot.noon, tz)}</span>
+                </p>
+                <div className="hero-actions">
+                  {(isLiveNow || countdown) && (
+                    <span className="pill live-pill">
+                      {(isLiveNow || ev.sunset > clockNow) && <i className="dot" aria-hidden="true" />}
+                      {isLiveNow ? `Live · ${countdown ?? clock(at, tz)}` : countdown}
+                    </span>
+                  )}
+                  <button type="button" className="share-btn" onClick={sharePlace} aria-label="Share link to this location">
+                    <svg viewBox="0 0 18 18" width="13" height="13" aria-hidden="true">
+                      <path d="M9 2v9M5.5 5.5L9 2l3.5 3.5M4 11.5v3a1.5 1.5 0 0 0 1.5 1.5h7a1.5 1.5 0 0 0 1.5-1.5v-3" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                    <span>{copied ? 'Link copied' : 'Share'}</span>
+                  </button>
+                </div>
               </div>
               <h1>{e.headline}</h1>
               <p className="lede">{e.summary}</p>
@@ -484,30 +649,49 @@ function SlotView({
 
       <div className="wrap timeline-wrap">
         <div className="glass timeline-bar">
+          {isBeforeTwilight && (
+            <div className="live-banner">
+              <span>Showing {skyKind} sky at <strong>{clock(at, tz)}</strong> — slide right or tap to preview {isRise ? 'sunrise' : 'sunset'}.</span>
+              <button type="button" className="banner-cta" onClick={jumpToPeak}>
+                Preview {clock(e.bestMoment, tz)} →
+              </button>
+            </div>
+          )}
+
           <div className="track">
             {e.best && <div className="band" style={{ left: `${pos(e.best.from)}%`, width: `${Math.max(2, pos(e.best.to) - pos(e.best.from))}%` }} />}
             {canStartAtNow && clockNow >= start && clockNow <= end && (
               <div className="now-mark" style={{ left: `${pos(clockNow)}%` }} title={`Now (${clock(clockNow, tz)})`} />
             )}
-            <div className="mark" style={{ left: `${pos(ev.sunset)}%` }} title={`${isRise ? 'Sunrise' : 'Sunset'} ${clock(ev.sunset, tz)}`} />
+            <div className="mark" style={{ left: `${sunPos}%` }} title={`${isRise ? 'Sunrise' : 'Sunset'} ${clock(ev.sunset, tz)}`} />
             <input type="range" min={start} max={end} step={sliderStep} value={at} aria-label="Move through time"
               aria-valuetext={`${clock(at, tz)}, ${relText}${phase ? `, ${phase.name}` : ''}`}
               onKeyDown={(k) => {
-                const d = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[k.key]
-                if (d) { k.preventDefault(); setPlaying(false); setT(at + d * (sliderStep * 4)) }
+                const big = (end - start) > 3 * HOUR ? 30 * MIN : 10 * MIN
+                const small = sliderStep * 4
+                if (k.key === 'ArrowLeft' || k.key === 'ArrowDown') { k.preventDefault(); setManualTime(at - small) }
+                else if (k.key === 'ArrowRight' || k.key === 'ArrowUp') { k.preventDefault(); setManualTime(at + small) }
+                else if (k.key === 'PageDown') { k.preventDefault(); setManualTime(at - big) }
+                else if (k.key === 'PageUp') { k.preventDefault(); setManualTime(at + big) }
+                else if (k.key === 'Home') { k.preventDefault(); setManualTime(start) }
+                else if (k.key === 'End') { k.preventDefault(); setManualTime(end) }
               }}
-              onChange={(x) => { setPlaying(false); setT(Number(x.target.value)) }} />
+              onChange={(x) => setManualTime(Number(x.target.value))} />
           </div>
 
           <div className="track-ticks" aria-hidden="true">
             <span>{canStartAtNow && !zoomTwilight && Math.abs(start - clockNow) < 2 * MIN ? `Now (${clock(start, tz)})` : clock(start, tz)}</span>
-            <span>{isRise ? 'Sunrise' : 'Sunset'} {clock(ev.sunset, tz)}</span>
+            {sunPos >= 18 && sunPos <= 82 && (
+              <span className="sun-tick" style={{ left: `${sunPos}%` }}>
+                {isRise ? 'Sunrise' : 'Sunset'} {clock(ev.sunset, tz)}
+              </span>
+            )}
             <span>{clock(end, tz)}</span>
           </div>
 
           <div className="readout">
             <div className="controls-left">
-              <button className="play" onClick={() => { if (!playing && at >= end - MIN) setT(start); setPlaying(!playing) }}>
+              <button type="button" className="play" onClick={togglePlay}>
                 {playing ? (
                   <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="3" y="2.5" width="3.5" height="11" rx="1" fill="currentColor" /><rect x="9.5" y="2.5" width="3.5" height="11" rx="1" fill="currentColor" /></svg>
                 ) : (
@@ -516,20 +700,13 @@ function SlotView({
                 <span>{playing ? 'Pause' : 'Play'}</span>
               </button>
               {canStartAtNow && (
-                <button className="chip-btn" aria-pressed={isLiveNow} onClick={jumpToNow}>Now</button>
+                <button type="button" className="chip-btn" aria-pressed={isLiveNow} onClick={jumpToNow}>Now</button>
               )}
-              <button className="chip-btn" aria-pressed={Math.abs(at - e.bestMoment) < 2 * MIN && !isLiveNow} onClick={jumpToPeak}>
+              <button type="button" className="chip-btn" aria-pressed={Math.abs(at - e.bestMoment) < 2 * MIN && !isLiveNow} onClick={jumpToPeak}>
                 {e.best ? 'Peak' : isRise ? 'Sunrise' : 'Sunset'}
               </button>
               {hasLeadGap && (
-                <button className="chip-btn" aria-pressed={zoomTwilight} onClick={() => {
-                  setPlaying(false)
-                  setZoomTwilight((z) => {
-                    const next = !z
-                    if (next && at < win.start) setT(e.bestMoment)
-                    return next
-                  })
-                }}>
+                <button type="button" className="chip-btn" aria-pressed={zoomTwilight} onClick={toggleZoom}>
                   {zoomTwilight ? 'From now' : 'Zoom event'}
                 </button>
               )}
@@ -543,13 +720,13 @@ function SlotView({
 
             <div className="slot-nav">
               {onPrev && prevSlot && (
-                <button className="step-btn" onClick={onPrev} title={`Previous: ${prevSlot.label}`}>
-                  ← {prevSlot.mode === 'sunrise' ? 'Sunrise' : 'Sunset'}
+                <button type="button" className="step-btn" onClick={onPrev} title={`Previous: ${prevSlot.label}`}>
+                  ← {prevSlot.shortDay} {prevSlot.mode}
                 </button>
               )}
               {onNext && nextSlot && (
-                <button className="step-btn" onClick={onNext} title={`Next: ${nextSlot.label}`}>
-                  {nextSlot.mode === 'sunrise' ? 'Next sunrise' : 'Next sunset'} →
+                <button type="button" className="step-btn next" onClick={onNext} title={`Next: ${nextSlot.label}`}>
+                  {nextSlot.shortDay} {nextSlot.mode} →
                 </button>
               )}
             </div>
@@ -570,7 +747,13 @@ function SlotView({
         <ol className="phases">
           {phaseItems.map(({ p, mid, state: phaseState }) => (
             <li key={p.id}>
-              <button className="glass phase-card" aria-pressed={p === phase} onClick={() => { setPlaying(false); setT(mid) }}>
+              <button type="button" className="glass phase-card" aria-pressed={p === phase} onClick={() => {
+                setPlaying(false)
+                setFollowLive(false)
+                if (hasLeadGap) setZoomTwilight(true)
+                setT(mid)
+                onJumpToSky()
+              }}>
                 <Sky state={phaseState} seed={index} label="" />
                 <div className="phase-body">
                   <span className="when">{clock(p.from, tz)} – {clock(p.to, tz)}</span>
@@ -607,7 +790,7 @@ const QualityCard = memo(function QualityCard({ e }: { e: Evening }) {
           </div>
         </div>
         <div className="quality-meta">
-          <span className="tier-label" style={{ color: e.accent }}>{e.tier}</span>
+          <span className="tier-label">{e.tier}</span>
           <p className="confidence">
             {steady >= 0.8 ? 'Steady forecast' : steady >= 0.5 ? 'Could shift' : 'Toss-up'} · {e.agree}/{e.trials} runs
           </p>
@@ -634,6 +817,10 @@ const QualityCard = memo(function QualityCard({ e }: { e: Evening }) {
 const EveningBento = memo(function EveningBento({ e, tz, peakCountdown, activeTime }: { e: Evening; tz: string; peakCountdown: string | null; activeTime: number }) {
   const ev = e.events
   const isRise = e.mode === 'sunrise'
+  const horizonClarity = useMemo(
+    () => Math.round(e.metrics.horizon * e.stateAt(ev.sunset).hazeLight * 100),
+    [e, ev.sunset],
+  )
   return (
     <section className="wrap bento-3" aria-label="Key forecast answers">
       <article className="glass bento-card accent-card">
@@ -664,8 +851,8 @@ const EveningBento = memo(function EveningBento({ e, tz, peakCountdown, activeTi
         <p className="card-value">{e.sunAnswer.value}</p>
         <p className="card-detail">{e.sunAnswer.detail}</p>
         <div className="card-bar">
-          <div className="bar-label"><span>Direct path clarity</span><strong>{Math.round(e.metrics.horizon * 100)}%</strong></div>
-          <div className="meter"><i style={{ width: `${Math.round(e.metrics.horizon * 100)}%` }} /></div>
+          <div className="bar-label"><span>Effective horizon clarity</span><strong>{horizonClarity}%</strong></div>
+          <div className="meter"><i style={{ width: `${horizonClarity}%` }} /></div>
         </div>
       </article>
 

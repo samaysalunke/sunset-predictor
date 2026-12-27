@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DIST, hazeFadeAngle, predictEvening, trace, type Column, type Corridor, type CorridorAt } from './model'
+import { DIST, hazeFadeAngle, predictEvening, skyState, trace, type Column, type Corridor, type CorridorAt } from './model'
 import { HOUR, sunEvents } from './solar'
 import { clock, localNoon } from './time'
 import { buildAtmosphere, parseCoordinates } from './weather'
@@ -119,9 +119,18 @@ describe('data', () => {
     expect(a.at(1.5 * HOUR)![0].aodEstimated).toBe(true)
     expect(a.at(5 * HOUR)).toBeNull()
   })
-  it('reads typed coordinates', () => {
+  it('does not redden clouds at midday', () => {
+    const midday = skyState(uniform({ low: 0.5, mid: 0.5 }), 40)
+    expect(midday.red.low[0]).toBe(0)
+    expect(midday.red.mid[0]).toBe(0)
+    expect(midday.horizonGlow).toBeGreaterThan(0)
+    expect(skyState(uniform(), -20).horizonGlow).toBe(0)
+  })
+  it('reads typed coordinates including negative hemispheres and parentheses', () => {
     expect(parseCoordinates('38.72, -9.14')).toMatchObject({ lat: 38.72, lon: -9.14 })
     expect(parseCoordinates('33.9 S, 18.4 E')).toMatchObject({ lat: -33.9, lon: 18.4 })
+    expect(parseCoordinates('-33.93°S, 18.42°E')).toMatchObject({ lat: -33.93, lon: 18.42 })
+    expect(parseCoordinates('(37.77, -122.42)')).toMatchObject({ lat: 37.77, lon: -122.42 })
     expect(parseCoordinates('Lisbon')).toBeNull()
     expect(parseCoordinates('95, 10')).toBeNull()
   })

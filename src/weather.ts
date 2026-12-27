@@ -186,10 +186,13 @@ export async function fetchAtmosphere(place: Place, azimuth: number, signal?: Ab
 }
 
 export function parseCoordinates(text: string): Place | null {
-  const m = text.trim().match(/^(-?\d{1,2}(?:\.\d+)?)\s*°?\s*([NS])?\s*[,\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*°?\s*([EW])?$/i)
+  const clean = text.trim().replace(/^\((.*)\)$/, '$1').trim()
+  const m = clean.match(/^(-?\d{1,2}(?:\.\d+)?)\s*°?\s*([NS])?\s*[,\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*°?\s*([EW])?$/i)
   if (!m) return null
-  const lat = Number(m[1]) * (m[2]?.toUpperCase() === 'S' ? -1 : 1)
-  const lon = Number(m[3]) * (m[4]?.toUpperCase() === 'W' ? -1 : 1)
+  const latRaw = Number(m[1])
+  const lonRaw = Number(m[3])
+  const lat = m[2] ? Math.abs(latRaw) * (m[2].toUpperCase() === 'S' ? -1 : 1) : latRaw
+  const lon = m[4] ? Math.abs(lonRaw) * (m[4].toUpperCase() === 'W' ? -1 : 1) : lonRaw
   if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null
   return { name: `${lat.toFixed(2)}, ${lon.toFixed(2)}`, lat, lon }
 }
@@ -238,8 +241,10 @@ export async function searchPlaces(text: string, signal: AbortSignal): Promise<P
     if (signal.aborted) throw e
   }
   if (places.length === 0) places = await searchOpenMeteo(text, signal)
-  if (searchCache.size >= 50) searchCache.delete(searchCache.keys().next().value!)
-  searchCache.set(key, places)
+  if (places.length > 0) {
+    if (searchCache.size >= 50) searchCache.delete(searchCache.keys().next().value!)
+    searchCache.set(key, places)
+  }
   return places
 }
 

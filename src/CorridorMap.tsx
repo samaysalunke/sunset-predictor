@@ -1,4 +1,4 @@
-import { memo, useMemo } from 'react'
+import { memo, useId, useMemo, useState } from 'react'
 import { DIST, type Evening } from './model'
 import { destination } from './solar'
 import { compass } from './time'
@@ -16,17 +16,38 @@ function mercator(lat: number, lon: number, zoom: number) {
   return { x, y }
 }
 
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+
 /** Dark-tile geographic map showing the 240 km sunset/sunrise light corridor and compass bearing. */
 export const CorridorMap = memo(function CorridorMap({ place, evening }: { place: Place; evening: Evening }) {
   const az = evening.events.azimuth
   const isRise = evening.mode === 'sunrise'
+  const beamId = useId()
+  const [failedTiles, setFailedTiles] = useState(0)
 
-  const { tiles, points, rayPath } = useMemo(() => {
-    const geo = DIST.map((d) => destination(place.lat, place.lon, az, d))
-    // Pick zoom so the 240 km ray spans ~65% of the viewport cleanly across latitudes.
-    const cosLat = Math.max(0.25, Math.cos((place.lat * Math.PI) / 180))
-    const metersPerPxNeeded = 240_000 / (Math.min(W, H) * 0.68)
-    const z = Math.max(4, Math.min(8, Math.round(Math.log2((156543.03392 * cosLat) / metersPerPxNeeded))))
+  const { tiles, points, rayPath, pxPerKm, badgeCorner } = useMemo(() => {
+    const raw = DIST.map((d) => destination(place.lat, place.lon, az, d))
+    // Unwrap longitudes relative to origin so antimeridian crossings stay contiguous.
+    let prevLon = raw[0].lon
+    const geo = raw.map((g) => {
+      let lon = g.lon
+      while (lon - prevLon > 180) lon -= 360
+      while (lon - prevLon < -180) lon += 360
+      prevLon = lon
+      return { lat: g.lat, lon }
+    })
+
+    // Pick the largest integer zoom where the full 240 km ray fits with generous margins.
+    let z = 4
+    for (let cand = 8; cand >= 4; cand--) {
+      const a = mercator(geo[0].lat, geo[0].lon, cand)
+      const b = mercator(geo[geo.length - 1].lat, geo[geo.length - 1].lon, cand)
+      if (Math.abs(b.x - a.x) <= W - 120 && Math.abs(b.y - a.y) <= H - 84) {
+        z = cand
+        break
+      }
+    }
+
     const proj = geo.map((g) => mercator(g.lat, g.lon, z))
     const midX = (proj[0].x + proj[proj.length - 1].x) * 0.5
     const midY = (proj[0].y + proj[proj.length - 1].y) * 0.5
@@ -61,17 +82,37 @@ export const CorridorMap = memo(function CorridorMap({ place, evening }: { place
       high: evening.corridor[i].high,
     }))
     const path = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
-    return { tiles: tileList, points: pts, rayPath: path }
+    const totalPx = Math.hypot(pts[pts.length - 1].x - pts[0].x, pts[pts.length - 1].y - pts[0].y)
+
+    // Place compass badge in whichever corner stays clearest of the origin and 240 km endpoints.
+    const corners: { id: string; cx: number; cy: number }[] = [
+      { id: 'tr', cx: W - 64, cy: 32 },
+      { id: 'tl', cx: 64, cy: 32 },
+      { id: 'br', cx: W - 64, cy: H - 32 },
+      { id: 'bl', cx: 64, cy: H - 32 },
+    ]
+    const bestCorner = corners.reduce((best, c) => {
+      const score = Math.min(
+        Math.hypot(c.cx - pts[0].x, c.cy - pts[0].y),
+        Math.hypot(c.cx - pts[pts.length - 1].x, c.cy - pts[pts.length - 1].y),
+      )
+      return score > best.score ? { id: c.id, score } : best
+    }, { id: 'tr', score: -1 }).id
+
+    return { tiles: tileList, points: pts, rayPath: path, pxPerKm: totalPx / 240, badgeCorner: bestCorner }
   }, [place.lat, place.lon, az, evening.corridor])
 
-  const last = points[points.length - 1]
   const first = points[0]
-  const angleRad = Math.atan2(last.y - first.y, last.x - first.x)
-  const labelSide = Math.sin(angleRad) > 0 ? -12 : 16
+  const last = points[points.length - 1]
+  const len = Math.max(1, Math.hypot(last.x - first.x, last.y - first.y))
+  const ux = (last.x - first.x) / len
+  const uy = (last.y - first.y) / len
+  const nx = -uy
+  const ny = ux
 
   return (
     <div className="map-card">
-      <div className="map-stage" aria-label={`Map showing the 240 km ${isRise ? 'sunrise' : 'sunset'} light corridor toward ${compass(az)} (${Math.round(az)} degrees)`}>
+      <div className="map-stage">
         <div className="map-tiles" aria-hidden="true">
           {tiles.map((t) => (
             <img
@@ -82,23 +123,43 @@ export const CorridorMap = memo(function CorridorMap({ place, evening }: { place
               height={TILE}
               loading="lazy"
               decoding="async"
-              style={{ left: `${(t.left / W) * 100}%`, top: `${(t.top / H) * 100}%`, width: `${(TILE / W) * 100}%`, height: `${(TILE / H) * 100}%` }}
+              onError={(e) => {
+                e.currentTarget.style.display = 'none'
+                setFailedTiles((n) => n + 1)
+              }}
+              style={{
+                left: `${(t.left / W) * 100}%`,
+                top: `${(t.top / H) * 100}%`,
+                width: `calc(${(TILE / W) * 100}% + 0.5px)`,
+                height: `calc(${(TILE / H) * 100}% + 0.5px)`,
+              }}
             />
           ))}
         </div>
-        <svg viewBox={`0 0 ${W} ${H}`} className="map-overlay" role="img" aria-label={`Light path toward ${compass(az)}, ${Math.round(az)}°`}>
+        <svg viewBox={`0 0 ${W} ${H}`} className="map-overlay" role="img" aria-label={`240 km light path toward ${isRise ? 'sunrise' : 'sunset'} (${compass(az)}, ${Math.round(az)}°)`}>
           <defs>
-            <linearGradient id="corridorBeam" x1={first.x} y1={first.y} x2={last.x} y2={last.y} gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#ffffff" stopOpacity="0.85" />
+            <linearGradient id={beamId} x1={first.x} y1={first.y} x2={last.x} y2={last.y} gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#ffffff" stopOpacity="0.88" />
               <stop offset="55%" stopColor={evening.accent} stopOpacity="0.95" />
               <stop offset="100%" stopColor="#ffd36b" stopOpacity="1" />
             </linearGradient>
           </defs>
-          <path d={rayPath} className="map-beam-glow" stroke="url(#corridorBeam)" />
-          <path d={rayPath} className="map-beam" stroke="url(#corridorBeam)" />
+          {/* Subtle distance rings keep the map legible even if offline tiles fail */}
+          {[60, 120, 240].map((km) => (
+            <circle key={km} cx={first.x} cy={first.y} r={km * pxPerKm} className="map-ring" />
+          ))}
+          <path d={rayPath} className="map-beam-glow" stroke={`url(#${beamId})`} />
+          <path d={rayPath} className="map-beam" stroke={`url(#${beamId})`} />
           {points.map((p, i) => {
             const total = 1 - (1 - p.low) * (1 - p.mid) * (1 - p.high)
             const showLabel = i === 0 || i === 2 || i === 5
+            let lx = p.x
+            let ly = p.y
+            if (i === 0) { lx = p.x - ux * 18; ly = p.y - uy * 16 + 4 }
+            else if (i === 5) { lx = p.x + ux * 24; ly = p.y + uy * 18 + 4 }
+            else { lx = p.x + nx * 16; ly = p.y + ny * 16 + 4 }
+            lx = clamp(lx, 30, W - 30)
+            ly = clamp(ly, 18, H - 10)
             return (
               <g key={p.km}>
                 {total > 0.08 && (
@@ -106,7 +167,7 @@ export const CorridorMap = memo(function CorridorMap({ place, evening }: { place
                 )}
                 <circle cx={p.x} cy={p.y} r={i === 0 ? 5.5 : i === 5 ? 4.5 : 3.5} className={i === 0 ? 'map-origin' : 'map-node'} />
                 {showLabel && (
-                  <text x={p.x} y={p.y + (i === 0 ? -11 : labelSide)} textAnchor="middle" className={i === 0 ? 'map-label origin' : 'map-label'}>
+                  <text x={lx} y={ly} textAnchor="middle" className={i === 0 ? 'map-label origin' : 'map-label'}>
                     {i === 0 ? 'You' : `${p.km} km`}
                   </text>
                 )}
@@ -115,8 +176,8 @@ export const CorridorMap = memo(function CorridorMap({ place, evening }: { place
           })}
         </svg>
 
-        <div className="compass-badge" aria-hidden="true">
-          <svg viewBox="0 0 44 44" width="38" height="38">
+        <div className={`compass-badge ${badgeCorner}`} aria-hidden="true">
+          <svg viewBox="0 0 44 44" width="34" height="34">
             <circle cx="22" cy="22" r="19" className="compass-ring" />
             <text x="22" y="9" textAnchor="middle" className="compass-n">N</text>
             <g transform={`rotate(${az} 22 22)`}>
@@ -131,7 +192,10 @@ export const CorridorMap = memo(function CorridorMap({ place, evening }: { place
           </div>
         </div>
       </div>
-      <p className="map-credit">240 km light path toward {isRise ? 'sunrise' : 'sunset'} · Map © CARTO / OpenStreetMap</p>
+      <p className="map-credit">
+        240 km light path toward {isRise ? 'sunrise' : 'sunset'}
+        {failedTiles >= tiles.length ? ' · Distance rings shown (offline)' : ' · Map © CARTO / OpenStreetMap'}
+      </p>
     </div>
   )
 })
