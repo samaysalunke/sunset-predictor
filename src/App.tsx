@@ -6,7 +6,7 @@ import { Search } from './Search'
 import { Sky } from './Sky'
 import { HOUR, MIN, sunEvents, type SunEvents, type SunMode } from './solar'
 import { clock, compass, dayMonth, formatCountdown, localNoon, weekday } from './time'
-import { fetchAtmosphere, type Atmosphere, type Place } from './weather'
+import { fetchDualAtmosphere, type DualAtmosphere, type Place } from './weather'
 
 const DAYS = 7
 const STORE = 'sunset-place'
@@ -18,41 +18,65 @@ const SUGGESTED: Place[] = [
   { name: 'Santorini', region: 'Greece', lat: 36.39, lon: 25.46, tz: 'Europe/Athens' },
 ]
 
-interface Day { noon: number; label: string; events: SunEvents | null; evening: Evening | null }
-
-function firstDayOffset(place: Place, tz: string, now: number, mode: SunMode) {
-  const noon = localNoon(now, tz, 0)
-  const events = sunEvents(noon, place.lat, place.lon, mode)
-  const cutoff = mode === 'sunrise'
-    ? (events ? events.golden + 30 * MIN : 0)
-    : (events ? (events.dusk ?? events.sunset + HOUR) : 0)
-  const over = events && now > cutoff
-  return { noon, events, first: over ? 1 : 0 }
+interface Slot {
+  id: string
+  mode: SunMode
+  noon: number
+  offset: number
+  label: string
+  events: SunEvents
+  evening: Evening | null
 }
 
-function firstAzimuth(place: Place, tz: string, now: number, mode: SunMode) {
-  const { events, first } = firstDayOffset(place, tz, now, mode)
-  if (first === 0 && events) return events.azimuth
-  for (let i = first; i < DAYS + first; i++) {
-    const ev = sunEvents(localNoon(now, tz, i), place.lat, place.lon, mode)
-    if (ev) return ev.azimuth
+function eventWindow(ev: SunEvents, evening: Evening | null) {
+  if (ev.mode === 'sunrise') {
+    const start = Math.max(evening?.phases[0]?.from ?? ev.dusk ?? ev.sunset - 55 * MIN, ev.sunset - 75 * MIN)
+    const end = Math.min(ev.golden, ev.sunset + 75 * MIN)
+    return { start, end }
   }
-  return mode === 'sunrise' ? 90 : 270
+  const start = Math.max(ev.golden, ev.sunset - 75 * MIN)
+  const end = Math.min(evening?.phases[evening.phases.length - 1]?.to ?? ev.dusk ?? ev.sunset + 60 * MIN, ev.sunset + 90 * MIN)
+  return { start, end }
 }
 
-function listDays(place: Place, tz: string, now: number, mode: SunMode) {
-  const today = firstDayOffset(place, tz, now, mode)
-  const first = today.first
-  return Array.from({ length: DAYS }, (_, i) => {
-    const offset = i + first
-    const d = offset === 0
-      ? { noon: today.noon, events: today.events }
-      : (() => { const noon = localNoon(now, tz, offset); return { noon, events: sunEvents(noon, place.lat, place.lon, mode) } })()
-    const label = offset === 0
-      ? (mode === 'sunrise' ? 'This morning' : 'Tonight')
-      : offset === 1 ? 'Tomorrow' : weekday(d.noon, tz)
-    return { ...d, label }
-  })
+function sampleAzimuths(place: Place, tz: string, now: number) {
+  let sunsetAz = 270
+  let sunriseAz = 90
+  for (let i = 0; i < DAYS; i++) {
+    const noon = localNoon(now, tz, i)
+    const setEv = sunEvents(noon, place.lat, place.lon, 'sunset')
+    const riseEv = sunEvents(noon, place.lat, place.lon, 'sunrise')
+    if (setEv) sunsetAz = setEv.azimuth
+    if (riseEv) sunriseAz = riseEv.azimuth
+    if (setEv && riseEv) break
+  }
+  return { sunsetAz, sunriseAz }
+}
+
+function listUpcomingSlots(place: Place, tz: string, now: number, atm: DualAtmosphere | null): Slot[] {
+  const out: Slot[] = []
+  for (let i = 0; i < DAYS; i++) {
+    const noon = localNoon(now, tz, i)
+    for (const mode of ['sunrise', 'sunset'] as const) {
+      const ev = sunEvents(noon, place.lat, place.lon, mode)
+      if (!ev) continue
+      const cutoff = mode === 'sunrise'
+        ? ev.golden + 20 * MIN
+        : (ev.dusk ?? ev.sunset + HOUR) + 15 * MIN
+      if (now > cutoff) continue
+      const evening = atm
+        ? predictEvening(mode === 'sunrise' ? atm.sunrise : atm.sunset, ev, place.lat, place.lon, i)
+        : null
+      const label = i === 0
+        ? (mode === 'sunrise' ? 'This morning' : 'Tonight')
+        : i === 1
+          ? (mode === 'sunrise' ? 'Tomorrow morning' : 'Tomorrow evening')
+          : `${weekday(noon, tz)} ${mode === 'sunrise' ? 'morning' : 'evening'}`
+      out.push({ id: `${noon}-${mode}`, mode, noon, offset: i, label, events: ev, evening })
+    }
+  }
+  out.sort((a, b) => a.events.sunset - b.events.sunset)
+  return out
 }
 
 const loadPlace = (): Place | null => {
@@ -62,11 +86,10 @@ const loadPlace = (): Place | null => {
   } catch { return null }
 }
 
-type Load = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; atmosphere: Atmosphere }
+type Load = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; atmosphere: DualAtmosphere }
 
 export function App() {
   const [place, setPlace] = useState<Place | null>(loadPlace)
-  const [mode, setMode] = useState<SunMode>('sunset')
   const [load, setLoad] = useState<Load>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [now, setNow] = useState(Date.now)
@@ -78,18 +101,11 @@ export function App() {
     setNotice('')
     setLoad({ status: 'loading' })
     setAttempt(0)
-    setNow(Date.now())
+    const cur = Date.now()
+    setNow(cur)
+    setClockNow(cur)
     setPlace(p)
     try { localStorage.setItem(STORE, JSON.stringify(p)) } catch { /* private mode */ }
-  }, [])
-
-  const switchMode = useCallback((next: SunMode) => {
-    setMode((cur) => {
-      if (cur === next) return cur
-      setAttempt(0)
-      setNow(Date.now())
-      return next
-    })
   }, [])
 
   const locate = () => {
@@ -115,32 +131,30 @@ export function App() {
     if (!place) return
     const ctl = new AbortController()
     const guessTz = place.tz ?? 'UTC'
-    const bearing = firstAzimuth(place, guessTz, Date.now(), mode)
+    const { sunsetAz, sunriseAz } = sampleAzimuths(place, guessTz, Date.now())
     setLoad({ status: 'loading' })
-    fetchAtmosphere(place, bearing, ctl.signal, attempt > 0).then(
+    fetchDualAtmosphere(place, sunsetAz, sunriseAz, ctl.signal, attempt > 0).then(
       (atmosphere) => setLoad({ status: 'ready', atmosphere }),
       () => { if (!ctl.signal.aborted) setLoad({ status: 'error', message: 'The cloud forecast couldn’t be loaded.' }) },
     )
     return () => ctl.abort()
-  }, [place, mode, attempt])
+  }, [place, attempt])
 
-  // Live minute ticker for countdown pills without recomputing forecasts.
+  // Live minute ticker for countdowns and live-time tracking without recomputing forecasts.
   useEffect(() => {
     const id = setInterval(() => setClockNow(Date.now()), 30_000)
     return () => clearInterval(id)
   }, [])
 
   const tz = load.status === 'ready' ? load.atmosphere.tz : place?.tz ?? 'UTC'
-  const days: Day[] = useMemo(() => {
+  const slots: Slot[] = useMemo(() => {
     if (!place) return []
-    return listDays(place, tz, now, mode).map((d, i) => ({
-      ...d,
-      evening: load.status === 'ready' && d.events ? predictEvening(load.atmosphere.at, d.events, place.lat, place.lon, i) : null,
-    }))
-  }, [place, load, tz, now, mode])
+    return listUpcomingSlots(place, tz, now, load.status === 'ready' ? load.atmosphere : null)
+  }, [place, load, tz, now])
 
-  const latestCtx = useRef({ place, tz, mode, firstNoon: days[0]?.noon ?? 0 })
-  latestCtx.current = { place, tz, mode, firstNoon: days[0]?.noon ?? 0 }
+  // Refresh stale forecasts (>30 min) or advance automatically when the current event ends.
+  const latestCtx = useRef({ place, tz, firstId: slots[0]?.id ?? '' })
+  latestCtx.current = { place, tz, firstId: slots[0]?.id ?? '' }
   useEffect(() => {
     let last = Date.now()
     const onShow = () => {
@@ -153,11 +167,10 @@ export function App() {
         setAttempt((a) => a + 1)
         return
       }
-      const { place: p, tz: curTz, mode: curMode, firstNoon } = latestCtx.current
+      const { place: p, tz: curTz, firstId } = latestCtx.current
       if (p) {
-        const nextFirst = firstDayOffset(p, curTz, cur, curMode)
-        const nextNoon = nextFirst.first === 0 ? nextFirst.noon : localNoon(cur, curTz, 1)
-        if (nextNoon !== firstNoon) setNow(cur)
+        const nextFirst = listUpcomingSlots(p, curTz, cur, null)[0]?.id ?? ''
+        if (nextFirst !== firstId) setNow(cur)
       }
     }
     document.addEventListener('visibilitychange', onShow)
@@ -167,33 +180,27 @@ export function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <div className="brand-group">
-          <p className="brand">
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-              <defs>
-                <linearGradient id="sunMark" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#ffd36b" />
-                  <stop offset="100%" stopColor="#ff6f59" />
-                </linearGradient>
-              </defs>
-              <path d="M5 15a7 7 0 0 1 14 0z" fill="url(#sunMark)" />
-              <path d="M2.5 17.5h19" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" opacity="0.7" />
-              <path d="M6.5 20.5h11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" opacity="0.35" />
-            </svg>
-            <span>Sunset Predictor</span>
-          </p>
-          <div className="mode-toggle" role="group" aria-label="Forecast mode">
-            <button type="button" aria-pressed={mode === 'sunset'} onClick={() => switchMode('sunset')}>Sunset</button>
-            <button type="button" aria-pressed={mode === 'sunrise'} onClick={() => switchMode('sunrise')}>Sunrise</button>
-          </div>
-        </div>
+        <p className="brand">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <defs>
+              <linearGradient id="sunMark" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#ffd36b" />
+                <stop offset="100%" stopColor="#ff6f59" />
+              </linearGradient>
+            </defs>
+            <path d="M5 15a7 7 0 0 1 14 0z" fill="url(#sunMark)" />
+            <path d="M2.5 17.5h19" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" opacity="0.7" />
+            <path d="M6.5 20.5h11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" opacity="0.35" />
+          </svg>
+          <span>Sunset Predictor</span>
+        </p>
         <Search onPick={choose} onLocate={locate} locating={locating} />
       </header>
       {notice && <p className="notice" role="alert">{notice}</p>}
-      {!place ? <Welcome onPick={choose} mode={mode} />
-        : load.status === 'ready' && days.some((d) => d.evening)
-          ? <Forecast key={`${place.lat},${place.lon},${mode}`} place={place} days={days} tz={tz} airQuality={load.atmosphere.airQuality} clockNow={clockNow} />
-          : <Waiting place={place} load={load} days={days} tz={tz} mode={mode} tzKnown={load.status === 'ready' || !!place.tz} retry={() => setAttempt((a) => a + 1)} />}
+      {!place ? <Welcome onPick={choose} />
+        : load.status === 'ready' && slots.some((s) => s.evening)
+          ? <Forecast key={`${place.lat},${place.lon}`} place={place} slots={slots} tz={tz} airQuality={load.atmosphere.airQuality} clockNow={clockNow} />
+          : <Waiting place={place} load={load} slots={slots} tz={tz} tzKnown={load.status === 'ready' || !!place.tz} retry={() => setAttempt((a) => a + 1)} />}
       <footer>
         <p>Predictions model a sea-level horizon using curved-earth ray marching along the solar azimuth. Hills, buildings, or trees can obscure the final degrees.</p>
         <p>Weather &amp; air quality by <a href="https://open-meteo.com/">Open-Meteo</a> (CC BY 4.0, CAMS) · Place search by <a href="https://photon.komoot.io/">Photon</a> / <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · Solar geometry computed locally.</p>
@@ -207,9 +214,8 @@ const DEMO: Corridor = DIST.map((d) => ({
   rainChance: null, temp: null, pm25: null, dust: null,
 }))
 
-function Welcome({ onPick, mode }: { onPick: (p: Place) => void; mode: SunMode }) {
+function Welcome({ onPick }: { onPick: (p: Place) => void }) {
   const state = useMemo(() => skyState(DEMO, -2.1), [])
-  const label = mode === 'sunrise' ? 'sunrise' : 'sunset'
   return (
     <main>
       <section className="hero-section">
@@ -219,9 +225,9 @@ function Welcome({ onPick, mode }: { onPick: (p: Place) => void; mode: SunMode }
         </div>
         <div className="hero-overlay wrap">
           <div className="hero-copy">
-            <p className="eyebrow">Atmospheric ray-marching forecast</p>
-            <h1>See how {mode === 'sunrise' ? 'tomorrow’s sunrise' : 'tonight’s sunset'} will actually unfold</h1>
-            <p className="lede">We trace sunlight 240 km across three cloud layers along the exact {label} bearing—telling you whether the sun reaches the horizon, if clouds ignite, and the exact minutes to step outside.</p>
+            <p className="eyebrow">Live atmospheric ray-marching</p>
+            <h1>See the sky right now, and slide forward into golden hour</h1>
+            <p className="lede">We trace sunlight 240 km across three cloud layers along the exact solar bearing—automatically tracking whichever sunrise or sunset comes next and letting you scrub straight into the future.</p>
             <div className="chips">
               {SUGGESTED.map((p) => (
                 <button key={p.name} onClick={() => onPick(p)}>
@@ -237,18 +243,18 @@ function Welcome({ onPick, mode }: { onPick: (p: Place) => void; mode: SunMode }
   )
 }
 
-function Waiting({ place, load, days, tz, mode, tzKnown, retry }: { place: Place; load: Load; days: Day[]; tz: string; mode: SunMode; tzKnown: boolean; retry: () => void }) {
-  const first = days[0]
-  const polar = days.length > 0 && days.every((d) => !d.events)
-  const label = mode === 'sunrise' ? 'Sunrise' : 'Sunset'
-  const sun = first?.events && tzKnown
-    ? `${label} is at ${clock(first.events.sunset, tz)}, toward ${compass(first.events.azimuth)} (${Math.round(first.events.azimuth)}°).` : ''
+function Waiting({ place, load, slots, tz, tzKnown, retry }: { place: Place; load: Load; slots: Slot[]; tz: string; tzKnown: boolean; retry: () => void }) {
+  const first = slots[0]
+  const polar = load.status === 'ready' && slots.length === 0
+  const label = first?.mode === 'sunrise' ? 'Sunrise' : 'Sunset'
+  const sun = first && tzKnown
+    ? `Next ${label.toLowerCase()} is at ${clock(first.events.sunset, tz)}, toward ${compass(first.events.azimuth)} (${Math.round(first.events.azimuth)}°).` : ''
   return (
     <main className="wrap waiting" aria-live="polite">
       <div className="glass waiting-card">
         <p className="eyebrow">{place.name}{place.region && ` · ${place.region}`}</p>
-        {polar ? <><h1>No {label.toLowerCase()} here this week</h1><p className="lede">The sun stays above or below the horizon all day at this latitude. Try somewhere closer to the equator.</p></>
-          : load.status === 'loading' ? <><h1>Tracing the sky 240 km toward the {label.toLowerCase()}…</h1><p className="lede">{sun}</p><div className="pulse-bar" aria-hidden="true" /></>
+        {polar ? <><h1>No sunrise or sunset here this week</h1><p className="lede">The sun stays above or below the horizon all day at this latitude. Try somewhere closer to the equator.</p></>
+          : load.status === 'loading' ? <><h1>Tracing the sky 240 km along the horizon…</h1><p className="lede">{sun}</p><div className="pulse-bar" aria-hidden="true" /></>
           : <>
               <h1>{load.status === 'error' ? load.message : 'There’s no cloud forecast for this spot'}</h1>
               <p className="lede">{sun} {load.status === 'error' && 'Check your connection and try again.'}</p>
@@ -259,56 +265,100 @@ function Waiting({ place, load, days, tz, mode, tzKnown, retry }: { place: Place
   )
 }
 
-function Forecast({ place, days, tz, airQuality, clockNow }: { place: Place; days: Day[]; tz: string; airQuality: boolean; clockNow: number }) {
-  const [picked, setPicked] = useState(() => days.findIndex((d) => d.evening))
-  const index = days[picked]?.evening ? picked : days.findIndex((d) => d.evening)
-  const day = days[index]
+function Forecast({ place, slots, tz, airQuality, clockNow }: { place: Place; slots: Slot[]; tz: string; airQuality: boolean; clockNow: number }) {
+  const [picked, setPicked] = useState(() => slots.findIndex((s) => s.evening))
+  const [filter, setFilter] = useState<'all' | 'sunset' | 'sunrise'>('all')
+  const index = slots[picked]?.evening ? picked : slots.findIndex((s) => s.evening)
+  const slot = slots[index]
   const best = useMemo(
-    () => days.reduce((b, d, i) => (d.evening && d.evening.score > (days[b].evening?.score ?? -1) ? i : b), index),
-    [days, index],
+    () => slots.reduce((b, s, i) => (s.evening && s.evening.score > (slots[b].evening?.score ?? -1) ? i : b), index),
+    [slots, index],
   )
-  const weekStates = useMemo(
-    () => days.map((d) => (d.evening ? d.evening.stateAt(d.evening.bestMoment) : null)),
-    [days],
+  const slotStates = useMemo(
+    () => slots.map((s) => (s.evening ? s.evening.stateAt(s.evening.bestMoment) : null)),
+    [slots],
   )
   const top = useRef<HTMLElement>(null)
-  const accent = day.evening?.accent ?? '#ff9d5c'
-  const isRise = day.evening?.mode === 'sunrise'
+  const accent = slot.evening?.accent ?? '#ff9d5c'
+
+  const selectSlot = useCallback((i: number, scroll = false) => {
+    setPicked(i)
+    if (scroll) {
+      top.current?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+    }
+  }, [])
+
+  const prevIdx = useMemo(() => {
+    for (let i = index - 1; i >= 0; i--) if (slots[i].evening) return i
+    return -1
+  }, [slots, index])
+  const nextIdx = useMemo(() => {
+    for (let i = index + 1; i < slots.length; i++) if (slots[i].evening) return i
+    return -1
+  }, [slots, index])
+
+  const visibleSlots = useMemo(
+    () => slots.map((s, i) => ({ s, i })).filter(({ s }) => filter === 'all' || s.mode === filter),
+    [slots, filter],
+  )
 
   return (
     <main ref={top} style={{ '--accent': accent } as CSSProperties}>
-      <EveningView key={day.noon} place={place} day={day} tz={tz} index={index} airQuality={airQuality} clockNow={clockNow} />
+      <SlotView
+        key={slot.id}
+        place={place}
+        slot={slot}
+        tz={tz}
+        index={index}
+        isCurrent={index === 0}
+        airQuality={airQuality}
+        clockNow={clockNow}
+        prevSlot={prevIdx >= 0 ? slots[prevIdx] : null}
+        nextSlot={nextIdx >= 0 ? slots[nextIdx] : null}
+        onPrev={prevIdx >= 0 ? () => selectSlot(prevIdx) : undefined}
+        onNext={nextIdx >= 0 ? () => selectSlot(nextIdx) : undefined}
+      />
+
       <section className="wrap week-section" aria-labelledby="week">
         <div className="section-head">
-          <h2 id="week">Next {days.length} {isRise ? 'mornings' : 'evenings'}</h2>
-          <p className="section-sub">Compare quality scores and peak light windows across the week</p>
+          <div>
+            <h2 id="week">Upcoming skies</h2>
+            <p className="section-sub">Every sunrise and sunset in chronological order—tap any to explore</p>
+          </div>
+          <div className="filter-pills" role="group" aria-label="Filter upcoming skies">
+            <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>All</button>
+            <button type="button" aria-pressed={filter === 'sunset'} onClick={() => setFilter('sunset')}>Sunsets</button>
+            <button type="button" aria-pressed={filter === 'sunrise'} onClick={() => setFilter('sunrise')}>Sunrises</button>
+          </div>
         </div>
         <ol className="week">
-          {days.map((d, i) => (
-            <li key={d.noon}>
-              <button disabled={!d.evening} aria-pressed={i === index} className="glass week-card" onClick={() => {
-                setPicked(i)
-                top.current?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
-              }}>
+          {visibleSlots.map(({ s, i }) => (
+            <li key={s.id}>
+              <button disabled={!s.evening} aria-pressed={i === index} className="glass week-card" onClick={() => selectSlot(i, true)}>
                 <div className="week-thumb">
-                  {weekStates[i] ? <Sky state={weekStates[i]!} seed={i} label="" /> : <div className="blank" />}
-                  {d.evening && (
-                    <span className="score-chip" style={{ '--chip': d.evening.accent } as CSSProperties}>
-                      {d.evening.quality}
+                  {slotStates[i] ? <Sky state={slotStates[i]!} seed={i} label="" /> : <div className="blank" />}
+                  {s.evening && (
+                    <span className="score-chip" style={{ '--chip': s.evening.accent } as CSSProperties}>
+                      {s.evening.quality}
                     </span>
                   )}
                 </div>
                 <div className="week-meta">
-                  <span className="day"><strong>{d.label}</strong> <span>{dayMonth(d.noon, tz)}</span></span>
-                  <span className="verdict">{d.evening ? d.evening.short : d.events ? 'No forecast yet' : `No ${isRise ? 'sunrise' : 'sunset'}`}</span>
+                  <span className="day">
+                    <strong>{s.label}</strong>
+                    <span className={`kind-tag ${s.mode}`}>{s.mode === 'sunrise' ? '↗ Sunrise' : '↘ Sunset'}</span>
+                    <span>{dayMonth(s.noon, tz)}</span>
+                  </span>
+                  <span className="verdict">{s.evening ? s.evening.short : 'No forecast yet'}</span>
                 </div>
                 <div className="week-times">
-                  {d.events && <span>{isRise ? 'Sunrise' : 'Sunset'} <strong>{clock(d.events.sunset, tz)}</strong></span>}
-                  {d.evening?.best && <span className="best-range">Best {clock(d.evening.best.from, tz)}–{clock(d.evening.best.to, tz)}</span>}
+                  <span>{s.mode === 'sunrise' ? 'Sunrise' : 'Sunset'} <strong>{clock(s.events.sunset, tz)}</strong></span>
+                  {s.evening?.best && <span className="best-range">Best {clock(s.evening.best.from, tz)}–{clock(s.evening.best.to, tz)}</span>}
                 </div>
                 <div className="week-badges">
-                  {d.evening && <span className="tier-pill">{d.evening.tier}</span>}
-                  {i === best && days[best].evening!.quality >= 50 && <em>Best this week</em>}
+                  {s.evening && <span className="tier-pill">{s.evening.tier}</span>}
+                  {i === 0 && <span className="next-tag">Up next</span>}
+                  {i === best && slots[best].evening!.quality >= 50 && <em>Best this week</em>}
                 </div>
               </button>
             </li>
@@ -319,25 +369,50 @@ function Forecast({ place, days, tz, airQuality, clockNow }: { place: Place; day
   )
 }
 
-function EveningView({ place, day, tz, index, airQuality, clockNow }: { place: Place; day: Day; tz: string; index: number; airQuality: boolean; clockNow: number }) {
-  const e = day.evening!
+function SlotView({
+  place, slot, tz, index, isCurrent, airQuality, clockNow, prevSlot, nextSlot, onPrev, onNext,
+}: {
+  place: Place
+  slot: Slot
+  tz: string
+  index: number
+  isCurrent: boolean
+  airQuality: boolean
+  clockNow: number
+  prevSlot: Slot | null
+  nextSlot: Slot | null
+  onPrev?: () => void
+  onNext?: () => void
+}) {
+  const e = slot.evening!
   const ev = e.events
   const isRise = e.mode === 'sunrise'
-  const start = isRise
-    ? Math.max(e.phases[0]?.from ?? ev.sunset - 60 * MIN, ev.sunset - 75 * MIN)
-    : Math.max(ev.golden, ev.sunset - 75 * MIN)
-  const end = isRise
-    ? Math.min(ev.golden, ev.sunset + 75 * MIN)
-    : Math.min(e.phases[e.phases.length - 1]?.to ?? ev.sunset + 60 * MIN, ev.sunset + 90 * MIN)
+  const win = eventWindow(ev, e)
 
-  const [t, setT] = useState(e.bestMoment)
+  // On the active/upcoming event, default to showing NOW (live sky) and let the slider move forward into the future.
+  const canStartAtNow = isCurrent && clockNow <= win.end
+  const hasLeadGap = canStartAtNow && clockNow < win.start - 5 * MIN
+  const [zoomTwilight, setZoomTwilight] = useState(false)
+
+  const start = canStartAtNow && !zoomTwilight ? Math.min(clockNow, win.start) : win.start
+  const end = win.end
+
+  const [t, setT] = useState(() => (canStartAtNow ? Math.min(end, clockNow) : e.bestMoment))
   const [playing, setPlaying] = useState(false)
   const at = Math.min(end, Math.max(start, t))
   const state = useMemo(() => e.stateAt(at), [e, at])
-  const phase = e.phases.find((p) => at < p.to) ?? e.phases[e.phases.length - 1]
+  const phase = e.phases.find((p) => at >= p.from && at < p.to)
+    ?? (at < win.start ? null : e.phases[e.phases.length - 1])
+
+  const isLiveNow = isCurrent && Math.abs(at - clockNow) < 2 * MIN
   const rel = Math.round((at - ev.sunset) / MIN)
   const eventWord = isRise ? 'sunrise' : 'sunset'
-  const relText = rel === 0 ? `at ${eventWord}` : `${Math.abs(rel)} min ${rel < 0 ? 'before' : 'after'} ${eventWord}`
+  const relText = rel === 0
+    ? `at ${eventWord}`
+    : Math.abs(rel) >= 90
+      ? `${Math.floor(Math.abs(rel) / 60)}h ${Math.abs(rel) % 60}m ${rel < 0 ? 'before' : 'after'} ${eventWord}`
+      : `${Math.abs(rel)} min ${rel < 0 ? 'before' : 'after'} ${eventWord}`
+
   const pos = (ms: number) => ((Math.min(end, Math.max(start, ms)) - start) / Math.max(1, end - start)) * 100
 
   const phaseItems = useMemo(() => e.phases.map((p) => {
@@ -351,10 +426,11 @@ function EveningView({ place, day, tz, index, airQuality, clockNow }: { place: P
     if (!playing) return
     let raf = 0
     let prev = performance.now()
+    const duration = (end - start) > 3 * HOUR ? 18_000 : 14_000
     const tick = (n: number) => {
       const dt = n - prev
       prev = n
-      setT((v) => Math.min(end, v + (dt / 14_000) * (end - start)))
+      setT((v) => Math.min(end, v + (dt / duration) * (end - start)))
       raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
@@ -364,12 +440,23 @@ function EveningView({ place, day, tz, index, airQuality, clockNow }: { place: P
 
   const countdown = formatCountdown(ev.sunset, clockNow, isRise ? 'Sunrise' : 'Sunset')
   const peakCountdown = e.best ? formatCountdown(e.best.from, clockNow, 'Best light') : null
+  const sliderStep = (end - start) > 3 * HOUR ? MIN : MIN / 4
+
+  const jumpToNow = () => {
+    setPlaying(false)
+    setZoomTwilight(false)
+    setT(Math.min(end, clockNow))
+  }
+  const jumpToPeak = () => {
+    setPlaying(false)
+    setT(e.bestMoment)
+  }
 
   return (
     <>
       <section className="hero-section">
         <div className="stage">
-          <Sky state={state} seed={index} className="sky" label={`Predicted sky at ${clock(at, tz)}, ${relText}: ${phase?.note ?? ''}`} />
+          <Sky state={state} seed={index} className="sky" label={`Sky at ${clock(at, tz)}, ${relText}: ${phase?.note ?? 'Live sky before twilight'}`} />
           <div className="stage-scrim" aria-hidden="true" />
         </div>
 
@@ -378,8 +465,14 @@ function EveningView({ place, day, tz, index, airQuality, clockNow }: { place: P
             <div className="hero-copy">
               <div className="hero-pills">
                 <span className="pill where-pill">{place.name}{place.region && <span> · {place.region}</span>}</span>
-                <span className="pill date-pill">{day.label}, {dayMonth(day.noon, tz)}</span>
-                {countdown && <span className="pill live-pill"><i className="dot" aria-hidden="true" />{countdown}</span>}
+                <span className="pill date-pill">
+                  {isRise ? '↗' : '↘'} {slot.label}, {dayMonth(slot.noon, tz)}
+                </span>
+                {isLiveNow ? (
+                  <span className="pill live-pill"><i className="dot" aria-hidden="true" />Live now · {countdown ?? clock(at, tz)}</span>
+                ) : countdown ? (
+                  <span className="pill live-pill"><i className="dot" aria-hidden="true" />{countdown}</span>
+                ) : null}
               </div>
               <h1>{e.headline}</h1>
               <p className="lede">{e.summary}</p>
@@ -393,32 +486,73 @@ function EveningView({ place, day, tz, index, airQuality, clockNow }: { place: P
         <div className="glass timeline-bar">
           <div className="track">
             {e.best && <div className="band" style={{ left: `${pos(e.best.from)}%`, width: `${Math.max(2, pos(e.best.to) - pos(e.best.from))}%` }} />}
+            {canStartAtNow && clockNow >= start && clockNow <= end && (
+              <div className="now-mark" style={{ left: `${pos(clockNow)}%` }} title={`Now (${clock(clockNow, tz)})`} />
+            )}
             <div className="mark" style={{ left: `${pos(ev.sunset)}%` }} title={`${isRise ? 'Sunrise' : 'Sunset'} ${clock(ev.sunset, tz)}`} />
-            <input type="range" min={start} max={end} step={MIN / 4} value={at} aria-label="Time of twilight"
-              aria-valuetext={`${clock(at, tz)}, ${relText}, ${phase?.name ?? ''}`}
+            <input type="range" min={start} max={end} step={sliderStep} value={at} aria-label="Move through time"
+              aria-valuetext={`${clock(at, tz)}, ${relText}${phase ? `, ${phase.name}` : ''}`}
               onKeyDown={(k) => {
                 const d = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[k.key]
-                if (d) { k.preventDefault(); setPlaying(false); setT(at + d * MIN) }
+                if (d) { k.preventDefault(); setPlaying(false); setT(at + d * (sliderStep * 4)) }
               }}
               onChange={(x) => { setPlaying(false); setT(Number(x.target.value)) }} />
           </div>
+
+          <div className="track-ticks" aria-hidden="true">
+            <span>{canStartAtNow && !zoomTwilight && Math.abs(start - clockNow) < 2 * MIN ? `Now (${clock(start, tz)})` : clock(start, tz)}</span>
+            <span>{isRise ? 'Sunrise' : 'Sunset'} {clock(ev.sunset, tz)}</span>
+            <span>{clock(end, tz)}</span>
+          </div>
+
           <div className="readout">
-            <button className="play" onClick={() => { if (!playing && at >= end - MIN) setT(start); setPlaying(!playing) }}>
-              {playing ? (
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="3" y="2.5" width="3.5" height="11" rx="1" fill="currentColor" /><rect x="9.5" y="2.5" width="3.5" height="11" rx="1" fill="currentColor" /></svg>
-              ) : (
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><polygon points="3.5,2 13.5,8 3.5,14" fill="currentColor" /></svg>
+            <div className="controls-left">
+              <button className="play" onClick={() => { if (!playing && at >= end - MIN) setT(start); setPlaying(!playing) }}>
+                {playing ? (
+                  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="3" y="2.5" width="3.5" height="11" rx="1" fill="currentColor" /><rect x="9.5" y="2.5" width="3.5" height="11" rx="1" fill="currentColor" /></svg>
+                ) : (
+                  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><polygon points="3.5,2 13.5,8 3.5,14" fill="currentColor" /></svg>
+                )}
+                <span>{playing ? 'Pause' : 'Play'}</span>
+              </button>
+              {canStartAtNow && (
+                <button className="chip-btn" aria-pressed={isLiveNow} onClick={jumpToNow}>Now</button>
               )}
-              <span>{playing ? 'Pause' : `Play ${isRise ? 'dawn' : 'evening'}`}</span>
-            </button>
+              <button className="chip-btn" aria-pressed={Math.abs(at - e.bestMoment) < 2 * MIN && !isLiveNow} onClick={jumpToPeak}>
+                {e.best ? 'Peak' : isRise ? 'Sunrise' : 'Sunset'}
+              </button>
+              {hasLeadGap && (
+                <button className="chip-btn" aria-pressed={zoomTwilight} onClick={() => {
+                  setPlaying(false)
+                  setZoomTwilight((z) => {
+                    const next = !z
+                    if (next && at < win.start) setT(e.bestMoment)
+                    return next
+                  })
+                }}>
+                  {zoomTwilight ? 'From now' : 'Zoom event'}
+                </button>
+              )}
+            </div>
+
             <div className="readout-time">
               <strong>{clock(at, tz)}</strong>
-              <span>{relText}</span>
+              <span>{isLiveNow ? `Now · ${relText}` : relText}</span>
               <span className="elev-chip">Sun {state.elev >= 0 ? '+' : ''}{state.elev.toFixed(1)}°</span>
             </div>
-            <p className="facing">
-              Facing <strong>{compass(ev.azimuth)}</strong> · {Math.round(ev.azimuth)}°
-            </p>
+
+            <div className="slot-nav">
+              {onPrev && prevSlot && (
+                <button className="step-btn" onClick={onPrev} title={`Previous: ${prevSlot.label}`}>
+                  ← {prevSlot.mode === 'sunrise' ? 'Sunrise' : 'Sunset'}
+                </button>
+              )}
+              {onNext && nextSlot && (
+                <button className="step-btn" onClick={onNext} title={`Next: ${nextSlot.label}`}>
+                  {nextSlot.mode === 'sunrise' ? 'Next sunrise' : 'Next sunset'} →
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -427,8 +561,11 @@ function EveningView({ place, day, tz, index, airQuality, clockNow }: { place: P
 
       <section className="wrap" aria-labelledby="phases">
         <div className="section-head">
-          <h2 id="phases">Minute by minute</h2>
-          <p className="section-sub">Tap any phase to scrub the sky preview above</p>
+          <div>
+            <h2 id="phases">Minute by minute</h2>
+            <p className="section-sub">Tap any phase to jump the sky preview above</p>
+          </div>
+          <p className="facing-inline">Facing <strong>{compass(ev.azimuth)}</strong> · {Math.round(ev.azimuth)}°</p>
         </div>
         <ol className="phases">
           {phaseItems.map(({ p, mid, state: phaseState }) => (
@@ -548,8 +685,10 @@ const EveningWhy = memo(function EveningWhy({ place, e, airQuality }: { place: P
   return (
     <section className="wrap why" aria-labelledby="why">
       <div className="section-head">
-        <h2 id="why">Why the sky behaves this way</h2>
-        <p className="section-sub">Ray geometry across 240 km of atmosphere toward the {isRise ? 'rising' : 'setting'} sun</p>
+        <div>
+          <h2 id="why">Why the sky behaves this way</h2>
+          <p className="section-sub">Ray geometry across 240 km of atmosphere toward the {isRise ? 'rising' : 'setting'} sun</p>
+        </div>
       </div>
       <div className="why-grid">
         <div className="glass why-map-wrap">
@@ -574,7 +713,7 @@ const EveningWhy = memo(function EveningWhy({ place, e, airQuality }: { place: P
         <h3>Cloud layers &amp; light rays (0–240 km)</h3>
         <CorridorChart evening={e} />
         <p className="quiet">
-          {!airQuality ? 'Air quality data didn’t load, so haze is estimated from visibility. ' : c.aodEstimated ? 'Aerosol forecasts only reach about four days out, so this day’s haze is estimated from visibility. ' : ''}
+          {!airQuality ? 'Air quality data didn’t load, so haze is estimated from visibility. ' : c.aodEstimated ? 'Aerosol forecasts only reach about four days out, so this forecast’s haze is estimated from visibility. ' : ''}
           Conditions sampled at {isRise ? 'sunrise' : 'sunset'}. Cloud past 240 km is assumed to match the 240 km sample.
         </p>
       </div>

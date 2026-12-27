@@ -18,6 +18,7 @@ const AIR = ['aerosol_optical_depth', 'pm2_5', 'dust'] as const
 const CACHE_TTL = 20 * 60_000
 const MAX_CACHE = 24
 const atmCache = new Map<string, { at: number; value: Atmosphere }>()
+const dualCache = new Map<string, { at: number; value: DualAtmosphere }>()
 const searchCache = new Map<string, Place[]>()
 
 type NumSeries = (number | null)[] | undefined
@@ -29,6 +30,13 @@ export interface Atmosphere {
   airQuality: boolean
   /** Weather along the corridor at an instant, or null if the forecast doesn't reach it. */
   at: (ms: number) => Corridor | null
+}
+
+export interface DualAtmosphere {
+  tz: string
+  airQuality: boolean
+  sunset: (ms: number) => Corridor | null
+  sunrise: (ms: number) => Corridor | null
 }
 
 async function getJson(url: string, signal?: AbortSignal, ms = 15_000) {
@@ -118,6 +126,43 @@ export function buildAtmosphere(wx: ApiPoint[], air: ApiPoint[] | null): Atmosph
       return cols
     },
   }
+}
+
+export async function fetchDualAtmosphere(
+  place: Place,
+  sunsetAz: number,
+  sunriseAz: number,
+  signal?: AbortSignal,
+  force = false,
+): Promise<DualAtmosphere> {
+  const key = `${place.lat.toFixed(2)},${place.lon.toFixed(2)},${Math.round(sunsetAz)},${Math.round(sunriseAz)}`
+  if (!force) {
+    const hit = dualCache.get(key)
+    if (hit && Date.now() - hit.at < CACHE_TTL) return hit.value
+  }
+  const origin = { lat: place.lat, lon: place.lon }
+  const setPts = DIST.slice(1).map((d) => destination(place.lat, place.lon, sunsetAz, d))
+  const risePts = DIST.slice(1).map((d) => destination(place.lat, place.lon, sunriseAz, d))
+  const wxPts = [origin, ...setPts, ...risePts]
+  const airPts = [origin, ...setPts.slice(0, 3), ...risePts.slice(0, 3)]
+  const coords = (list: { lat: number; lon: number }[]) =>
+    `latitude=${list.map((p) => p.lat.toFixed(3))}&longitude=${list.map((p) => p.lon.toFixed(3))}&timezone=auto&timeformat=unixtime&past_days=1`
+  const [wx, air] = await Promise.all([
+    getJson(`https://api.open-meteo.com/v1/forecast?${coords(wxPts)}&hourly=${VARS}&forecast_days=9`, signal),
+    getJson(`https://air-quality-api.open-meteo.com/v1/air-quality?${coords(airPts)}&hourly=${AIR}&forecast_days=7`, signal, 4_000).catch(() => null),
+  ])
+  const airArr = Array.isArray(air) && air.length >= 7 ? air : null
+  const setAtm = buildAtmosphere([wx[0], ...wx.slice(1, 6)], airArr ? [airArr[0], ...airArr.slice(1, 4)] : null)
+  const riseAtm = buildAtmosphere([wx[0], ...wx.slice(6, 11)], airArr ? [airArr[0], ...airArr.slice(4, 7)] : null)
+  const value: DualAtmosphere = {
+    tz: wx[0].timezone,
+    airQuality: airArr != null,
+    sunset: setAtm.at,
+    sunrise: riseAtm.at,
+  }
+  if (dualCache.size >= MAX_CACHE) dualCache.delete(dualCache.keys().next().value!)
+  dualCache.set(key, { at: Date.now(), value })
+  return value
 }
 
 export async function fetchAtmosphere(place: Place, azimuth: number, signal?: AbortSignal, force = false): Promise<Atmosphere> {
